@@ -216,23 +216,35 @@ class FeatureTracker:
         )
         if backward_points is None or backward_status is None:
             return current_points, accepted_mask
-        xy = current_points.reshape(-1, 2)
-        accepted_mask = (
-            (status.ravel() != 0)
-            & (backward_status.ravel() != 0)
-            & np.isfinite(xy).all(axis=1)
+        accepted_mask = (status.ravel() != 0) & (backward_status.ravel() != 0)
+        accepted_mask &= self._round_trip_ok(
+            current_points, backward_points, previous_points, gray.shape
         )
+        return current_points, accepted_mask
+
+    def _round_trip_ok(
+        self,
+        current_points: Array,
+        backward_points: Array,
+        previous_points: Array,
+        shape: tuple[int, ...],
+    ) -> Array:
+        """Finite, inside the image, and back within `fb_threshold_px` of the
+        start after tracking forward and back (tracking pixels)."""
+        import numpy as np
+
+        xy = current_points.reshape(-1, 2)
         round_trip_px = np.linalg.norm(
             (backward_points - previous_points).reshape(-1, 2), axis=1
         )
-        accepted_mask &= round_trip_px <= self.config.fb_threshold_px
-        accepted_mask &= (
-            (xy[:, 0] >= 0)
-            & (xy[:, 0] < gray.shape[1])
+        return (
+            np.isfinite(xy).all(axis=1)
+            & (round_trip_px <= self.config.fb_threshold_px)
+            & (xy[:, 0] >= 0)
+            & (xy[:, 0] < shape[1])
             & (xy[:, 1] >= 0)
-            & (xy[:, 1] < gray.shape[0])
+            & (xy[:, 1] < shape[0])
         )
-        return current_points, accepted_mask
 
     def _geometric_filter(
         self, previous_points: Array, current_points: Array, accepted_mask: Array

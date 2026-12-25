@@ -95,6 +95,30 @@ class PnpSnapshot:
     candidate_pose: Array | None  # RANSAC world-to-camera, before gates
 
 
+def _count_rejection(
+    counts: TriangulationCounts, error_px: float, parallax: float
+) -> bool:
+    """Count one valid candidate's outcome; True when it is rejected.
+
+    Accepted: worst reprojection error at most TRIANGULATION_MAX_ERROR_PX and
+    ray angle at least MIN_TRIANGULATION_PARALLAX_DEG. Otherwise it counts as a
+    high error if the error is over the limit, else as low parallax.
+    """
+    if (
+        error_px <= TRIANGULATION_MAX_ERROR_PX
+        and parallax >= MIN_TRIANGULATION_PARALLAX_DEG
+    ):
+        counts.accepted += 1
+        counts.accepted_parallax_deg.append(parallax)
+        counts.accepted_max_reprojection_px.append(error_px)
+        return False
+    if error_px > TRIANGULATION_MAX_ERROR_PX:
+        counts.high_reprojection_error += 1
+    else:
+        counts.low_parallax += 1
+    return True
+
+
 def _origin_pose() -> Array:
     """Identity world-to-camera pose of a segment's first camera."""
     import numpy as np
@@ -379,10 +403,7 @@ class MonocularOdometry:
                 center_b,
                 focal,
             )
-            if (
-                error_px <= TRIANGULATION_MAX_ERROR_PX
-                and parallax >= MIN_TRIANGULATION_PARALLAX_DEG
-            ):
+            if not _count_rejection(counts, error_px, parallax):
                 observations = ((pose_a, a[index]), (pose_b, b[index]))
                 self.map.admit(
                     key,
@@ -391,13 +412,6 @@ class MonocularOdometry:
                     step=self.step,
                     bootstrap=bootstrap,
                 )
-                counts.accepted += 1
-                counts.accepted_parallax_deg.append(parallax)
-                counts.accepted_max_reprojection_px.append(error_px)
-            elif error_px > TRIANGULATION_MAX_ERROR_PX:
-                counts.high_reprojection_error += 1
-            else:
-                counts.low_parallax += 1
 
     # -- Tracking against the map ----------------------------------------------
 

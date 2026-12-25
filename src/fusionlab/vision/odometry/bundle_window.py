@@ -101,23 +101,11 @@ class LocalBundleWindow:
             optimize_window,
         )
 
-        import numpy as np
-
         self._append(step, origin_points, pose, points)
-        window = self.frames
-        if len(window) < BA_MIN_WINDOW_FRAMES or step % BA_INTERVAL_STEPS:
-            return _skipped("waiting_for_window_or_interval"), None
-        identifiers = self._select_landmarks(landmarks)
-        if len(identifiers) < MIN_MAP_CORRESPONDENCES:
-            return _skipped("insufficient_multiview_landmarks"), None
-        poses = np.array([frame.pose for frame in window])
-        objects = np.array([landmarks[key] for key in identifiers])
-        observations = _window_observations(window, identifiers)
-        if any(
-            sum(o.camera == index for o in observations) < BA_MIN_OBSERVATIONS_PER_POSE
-            for index in range(len(window))
-        ):
-            return _skipped("insufficient_pose_observations"), None
+        problem = self._problem(step, landmarks)
+        if isinstance(problem, str):
+            return _skipped(problem), None
+        identifiers, poses, objects, observations = problem
         try:
             adjustment = optimize_window(poses, objects, observations, focal=focal)
         except DegenerateAnchorBaseline:
@@ -126,25 +114,58 @@ class LocalBundleWindow:
         diagnostics = adjustment.summary()
         diagnostics.update(
             attempted=True,
-            window_frames=len(window),
+            window_frames=len(self.frames),
             optimized_landmarks=len(identifiers),
         )
         if not adjustment.accepted:
             return diagnostics, None
-        new_poses = adjustment.poses
         proposed = {**landmarks, **dict(zip(identifiers, adjustment.points))}
         if not _keeps_current_support(
-            pose, landmarks, new_poses[-1], proposed, points, focal, diagnostics
+            pose, landmarks, adjustment.poses[-1], proposed, points, focal, diagnostics
         ):
             diagnostics.update(accepted=False, reason="current_frame_support_degraded")
             return diagnostics, None
-        for frame, new_pose in zip(window, new_poses):
+        return diagnostics, self._adopt(poses, adjustment.poses, proposed, diagnostics)
+
+    def _problem(
+        self, step: int, landmarks: dict[int, Array]
+    ) -> tuple[list[int], Array, Array, list[WindowObservation]] | str:
+        """(landmark IDs, window poses, their points, observations) when BA is
+        due and well posed; otherwise the reason it is skipped."""
+        import numpy as np
+
+        window = self.frames
+        if len(window) < BA_MIN_WINDOW_FRAMES or step % BA_INTERVAL_STEPS:
+            return "waiting_for_window_or_interval"
+        identifiers = self._select_landmarks(landmarks)
+        if len(identifiers) < MIN_MAP_CORRESPONDENCES:
+            return "insufficient_multiview_landmarks"
+        observations = _window_observations(window, identifiers)
+        if any(
+            sum(o.camera == index for o in observations) < BA_MIN_OBSERVATIONS_PER_POSE
+            for index in range(len(window))
+        ):
+            return "insufficient_pose_observations"
+        poses = np.array([frame.pose for frame in window])
+        objects = np.array([landmarks[key] for key in identifiers])
+        return identifiers, poses, objects, observations
+
+    def _adopt(
+        self,
+        poses: Array,
+        new_poses: Array,
+        proposed: dict[int, Array],
+        diagnostics: dict[str, Any],
+    ) -> BundleCorrection:
+        """Move the window to the adjusted poses, log them, and return the
+        correction for the estimator."""
+        for frame, new_pose in zip(self.frames, new_poses):
             frame.pose = new_pose.copy()
         diagnostics["window_pose_corrections"] = [
             {"step": frame.step, "world_to_camera": new_pose.tolist()}
-            for frame, new_pose in zip(window, new_poses)
+            for frame, new_pose in zip(self.frames, new_poses)
         ]
-        return diagnostics, BundleCorrection(poses, new_poses, proposed)
+        return BundleCorrection(poses, new_poses, proposed)
 
     def _append(
         self, step: int, origin_points: Rays | None, pose: Array, points: Rays

@@ -90,25 +90,32 @@ class LogSink:
         )
 
 
+MESSAGE_CLASSES = {
+    c.__name__: c
+    for c in (
+        ScalarSample,
+        OrientationSample,
+        ImageSample,
+        DepthSample,
+        SegmentBoundary,
+        Map2D,
+        Pose2D,
+        Trajectory2D,
+        Particles2D,
+    )
+}
+
+
 def read_log(path: Path) -> Iterator[tuple[str, RunSpec | FrameSpec | Message]]:
-    """Yield typed records in sequence, verifying asset containment and hashes."""
+    """Yield typed records in sequence, verifying asset containment and hashes.
+
+    Raises ValueError for an unknown schema, a missing or reordered record, an
+    unsupported message type, or an asset outside the log or not matching its
+    recorded size and SHA-256.
+    """
     manifest = json.loads((path / "manifest.json").read_text())
     if manifest.get("schema_version") != 1:
         raise ValueError("Unsupported viewer log schema")
-    classes = {
-        c.__name__: c
-        for c in (
-            ScalarSample,
-            OrientationSample,
-            ImageSample,
-            DepthSample,
-            SegmentBoundary,
-            Map2D,
-            Pose2D,
-            Trajectory2D,
-            Particles2D,
-        )
-    }
     with (path / "events.jsonl").open() as file:
         for index, line in enumerate(file):
             record = json.loads(line)
@@ -117,38 +124,43 @@ def read_log(path: Path) -> Iterator[tuple[str, RunSpec | FrameSpec | Message]]:
             name, run, data = record["type"], record["run_id"], record["payload"]
             if name == "RunSpec":
                 yield run, RunSpec(**data)
-                continue
-            if name == "FrameSpec":
+            elif name == "FrameSpec":
                 yield run, FrameSpec(**data)
-                continue
-            if name not in classes:
-                raise ValueError("Unsupported viewer log message")
-            if "asset" in data:
-                asset = data.pop("asset")
-                target = (path / asset["path"]).resolve()
-                if not target.is_relative_to(path.resolve()):
-                    raise ValueError("Asset escapes recording")
-                raw = target.read_bytes()
-                if (
-                    len(raw) != asset["size"]
-                    or sha256(raw).hexdigest() != asset["sha256"]
-                ):
-                    raise ValueError("Asset integrity failure")
-                data["data"] = raw
-            # JSON loses dataclass and tuple types. Rebuild the public message shapes
-            # before yielding records to the client for validation and playback.
-            data["time"] = SampleTime(**data["time"])
-            if name == "OrientationSample":
-                data["quaternion_xyzw"] = tuple(data["quaternion_xyzw"])
-            if name == "Map2D":
-                data["walls"] = tuple(
-                    tuple(tuple(p) for p in wall) for wall in data["walls"]
-                )
-            if name == "Pose2D":
-                data["xy"] = tuple(data["xy"])
-            if name == "Trajectory2D":
-                data["points"] = tuple(tuple(p) for p in data["points"])
-            if name == "Particles2D":
-                data["poses"] = tuple(tuple(p) for p in data["poses"])
-                data["weights"] = tuple(data["weights"])
-            yield run, classes[name](**data)
+            else:
+                yield run, _message(path, name, data)
+
+
+def _message(path: Path, name: str, data: dict[str, Any]) -> Message:
+    """Rebuild one message from its JSON payload, reading its asset if any."""
+    if name not in MESSAGE_CLASSES:
+        raise ValueError("Unsupported viewer log message")
+    if "asset" in data:
+        data["data"] = _read_asset(path, data.pop("asset"))
+    # JSON loses dataclass and tuple types. Rebuild the public message shapes
+    # before yielding records to the client for validation and playback.
+    data["time"] = SampleTime(**data["time"])
+    if name == "OrientationSample":
+        data["quaternion_xyzw"] = tuple(data["quaternion_xyzw"])
+    if name == "Map2D":
+        data["walls"] = tuple(tuple(tuple(p) for p in wall) for wall in data["walls"])
+    if name == "Pose2D":
+        data["xy"] = tuple(data["xy"])
+    if name == "Trajectory2D":
+        data["points"] = tuple(tuple(p) for p in data["points"])
+    if name == "Particles2D":
+        data["poses"] = tuple(tuple(p) for p in data["poses"])
+        data["weights"] = tuple(data["weights"])
+    message: Message = MESSAGE_CLASSES[name](**data)
+    return message
+
+
+def _read_asset(path: Path, asset: dict[str, Any]) -> bytes:
+    """An asset's bytes, checked to lie inside the log and to match its
+    recorded size and SHA-256."""
+    target = (path / asset["path"]).resolve()
+    if not target.is_relative_to(path.resolve()):
+        raise ValueError("Asset escapes recording")
+    raw = target.read_bytes()
+    if len(raw) != asset["size"] or sha256(raw).hexdigest() != asset["sha256"]:
+        raise ValueError("Asset integrity failure")
+    return raw

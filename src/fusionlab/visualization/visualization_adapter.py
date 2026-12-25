@@ -227,7 +227,7 @@ def export_orientation(
         )
     )
     origin = estimates[0].received_monotonic_ns
-    frames = set()
+    frames: set[str] = set()
     for estimate in estimates:
         frame = f"segment_{estimate.segment}"
         if frame not in frames:
@@ -240,38 +240,49 @@ def export_orientation(
             )
             frames.add(frame)
         stamp = SampleTime(frame, "receive", estimate.received_monotonic_ns - origin)
+        _publish_orientation(viewer, run, estimate, frame, stamp)
+    return len(estimates)
+
+
+def _publish_orientation(
+    viewer: ViewerClient,
+    run: str,
+    estimate: "OrientationEstimate",
+    frame: str,
+    stamp: SampleTime,
+) -> None:
+    """The gyro attitude, and the phone's and their disagreement when known."""
+    viewer.publish(
+        run,
+        OrientationSample(
+            entity_id="orientation/gyro_integrated",
+            time=stamp,
+            frame_id=frame,
+            quaternion_xyzw=estimate.orientation,
+            role="estimate",
+        ),
+    )
+    if estimate.reference_orientation is not None:
         viewer.publish(
             run,
             OrientationSample(
-                entity_id="orientation/gyro_integrated",
+                entity_id="orientation/phone_relative",
                 time=stamp,
                 frame_id=frame,
-                quaternion_xyzw=estimate.orientation,
-                role="estimate",
+                quaternion_xyzw=estimate.reference_orientation,
+                role="reference",
             ),
         )
-        if estimate.reference_orientation is not None:
-            viewer.publish(
-                run,
-                OrientationSample(
-                    entity_id="orientation/phone_relative",
-                    time=stamp,
-                    frame_id=frame,
-                    quaternion_xyzw=estimate.reference_orientation,
-                    role="reference",
-                ),
-            )
-        if estimate.error_deg is not None:
-            viewer.publish(
-                run,
-                ScalarSample(
-                    entity_id="signals/orientation_disagreement_deg",
-                    time=stamp,
-                    value=estimate.error_deg,
-                    units="deg",
-                ),
-            )
-    return len(estimates)
+    if estimate.error_deg is not None:
+        viewer.publish(
+            run,
+            ScalarSample(
+                entity_id="signals/orientation_disagreement_deg",
+                time=stamp,
+                value=estimate.error_deg,
+                units="deg",
+            ),
+        )
 
 
 def export_position(
@@ -280,8 +291,11 @@ def export_position(
     *,
     route_path: Path | None = None,
 ) -> int:
-    """Render XY dead reckoning and an optional, separately framed route sketch."""
+    """Render XY dead reckoning and an optional, separately framed route sketch.
 
+    Each integration segment gets its own trajectory and frame, because each
+    resets its origin and does not continue the previous one.
+    """
     if not result.estimates:
         raise ValueError("No position estimates to visualize")
     run = viewer.register_run(
@@ -292,26 +306,7 @@ def export_position(
     )
     origin = result.estimates[0].received_monotonic_ns
     if route_path is not None:
-        route = json.loads(Path(route_path).read_text())
-        points = tuple(tuple(p) for p in route["waypoints_m"])
-        viewer.register_frame(
-            run,
-            FrameSpec(
-                "route_sketch",
-                "User route: +X right, +Y up; not aligned to phone reference",
-            ),
-        )
-        viewer.publish(
-            run,
-            Trajectory2D(
-                entity_id="reported_route",
-                time=SampleTime("route", "receive", 0),
-                frame_id="route_sketch",
-                points=points,
-            ),
-        )
-    # Keep a separate trajectory for every integration segment because each
-    # segment resets its origin and does not establish continuity with the next.
+        _publish_route(viewer, run, route_path)
     paths: dict[str, list[tuple[float, float]]] = {}
     for i, estimate in enumerate(result.estimates):
         frame = f"phone_reference_segment_{estimate.segment}"
@@ -345,21 +340,50 @@ def export_position(
                     points=tuple(paths[frame]),
                 ),
             )
-        for axis, value in zip("xyz", estimate.position_m):
-            viewer.publish(
-                run,
-                ScalarSample(
-                    entity_id=f"signals/position_m/{axis}",
-                    time=stamp,
-                    value=value,
-                    units="m",
-                ),
-            )
-        speed = sqrt(sum(v * v for v in estimate.velocity_m_s))
+        _publish_position_signals(viewer, run, estimate, stamp)
+    return len(result.estimates)
+
+
+def _publish_route(viewer: ViewerClient, run: str, route_path: Path) -> None:
+    """The user's route sketch, in its own frame (not aligned to the phone)."""
+    route = json.loads(Path(route_path).read_text())
+    points = tuple(tuple(p) for p in route["waypoints_m"])
+    viewer.register_frame(
+        run,
+        FrameSpec(
+            "route_sketch",
+            "User route: +X right, +Y up; not aligned to phone reference",
+        ),
+    )
+    viewer.publish(
+        run,
+        Trajectory2D(
+            entity_id="reported_route",
+            time=SampleTime("route", "receive", 0),
+            frame_id="route_sketch",
+            points=points,
+        ),
+    )
+
+
+def _publish_position_signals(
+    viewer: ViewerClient, run: str, estimate: Any, stamp: SampleTime
+) -> None:
+    """Position (m) per axis and speed (m/s) as scalar channels."""
+    for axis, value in zip("xyz", estimate.position_m):
         viewer.publish(
             run,
             ScalarSample(
-                entity_id="signals/speed_m_s", time=stamp, value=speed, units="m/s"
+                entity_id=f"signals/position_m/{axis}",
+                time=stamp,
+                value=value,
+                units="m",
             ),
         )
-    return len(result.estimates)
+    speed = sqrt(sum(v * v for v in estimate.velocity_m_s))
+    viewer.publish(
+        run,
+        ScalarSample(
+            entity_id="signals/speed_m_s", time=stamp, value=speed, units="m/s"
+        ),
+    )

@@ -127,9 +127,12 @@ replay and report; and the five longest functions split (receiver `_receive`,
 viewer `api.publish` and `rerun_backend.publish`, `integrate_position`,
 `export_capture`), each also compared old against new on the same inputs. The
 receiver was checked over local TCP only, not with a live phone. Next actions:
-1. Remaining functions over 40 lines (68, the longest 125): mostly plotting,
-   inspection summaries and CLI parsers (`sensor_stream/cli.main`,
-   `depth_analysis.analyze`, `capture._plot_non_depth`, `calibrate`).
+1. Remaining functions over 40 lines (50, the longest 67, 2026-12-25): every
+   function over 50 lines that mixed several jobs is split. The rest are single
+   steps made long by docstrings, result dictionaries or argument lists
+   (`run_odometry`, `estimate_motion`, `diagnose_run`, `refine_landmark`).
+   `scripts/output_parity.sh` now also covers capture inspection, calibration,
+   the IMU baselines, `diagnose-map` and the viewer export (563 files).
 2. Then item 2 below: per-track triangulation as an opt-in landmark variant.
 
 The misleading trajectory rotation score is resolved (2026-12-25):

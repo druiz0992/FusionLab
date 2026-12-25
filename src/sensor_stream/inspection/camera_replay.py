@@ -9,43 +9,8 @@ from urllib.parse import quote
 from .camera import image_path
 from .capture import load_capture
 
-
-def write_replay(capture: Path, output: Path) -> int:
-    """Write an HTML page replaying the frames at source and receive times;
-    returns the number of frames."""
-    _, events = load_capture(capture)
-    frames = [e for e in events if e["type"] == "CameraSample"]
-    if not frames:
-        raise ValueError("Capture contains no camera frames")
-    origin = frames[0]["received_monotonic_ns"]
-    starts: dict[Any, tuple[int, int]] = {}
-    rows = []
-    for index, e in enumerate(frames):
-        if e["file_check"] != "ok":
-            raise ValueError(f"Frame {index} failed integrity check: {e['file_check']}")
-        key = (e["session_id"], e["stream_id"])
-        starts.setdefault(key, (e["source_time_ns"], e["received_monotonic_ns"]))
-        source_start, receive_start = starts[key]
-        receive = (e["received_monotonic_ns"] - origin) / 1e9
-        # Align each stream clock at its first received frame. Later differences
-        # show delivery lag growth without assuming the two clocks share an epoch.
-        source = (receive_start - origin + e["source_time_ns"] - source_start) / 1e9
-        rows.append(
-            {
-                "index": index,
-                "source": source,
-                "receive": receive,
-                "url": quote(
-                    os.path.relpath(
-                        image_path(capture, e["image_path"]), output.resolve().parent
-                    )
-                ),
-                "session": e["session_id"],
-                "stream": e["stream_id"],
-            }
-        )
-    payload = json.dumps(rows).replace("<", "\\u003c")
-    html = """<!doctype html><html lang="en"><meta charset="utf-8">
+# The replay page; FRAMES is replaced by the frame rows as JSON.
+REPLAY_PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 <title>Camera timing replay</title>
 <style>body{font:16px system-ui;background:#101722;color:#edf2fa;margin:24px}h1{font-size:24px}p{max-width:1000px;line-height:1.5}.views{display:flex;gap:20px}.view{flex:1;min-width:0}img{width:100%;height:55vh;object-fit:contain;background:#000}.controls{display:flex;gap:12px;align-items:center;margin:20px 0}input{flex:1}button,select{padding:8px}output{font-variant-numeric:tabular-nums}small{display:block;line-height:1.5} @media(max-width:700px){.views{display:block}img{height:30vh}}</style>
 <h1>Camera timing replay</h1>
@@ -65,7 +30,56 @@ play.onclick=()=>{if(current>=duration)current=0;running=!running;play.textConte
 document.getElementById('reset').onclick=()=>{current=0;running=false;play.textContent='Play';render();};seek.oninput=()=>{current=Number(seek.value);render();};
 document.getElementById('rotation').onchange=e=>{for(const id of ['source','receive'])document.getElementById(id).style.transform='rotate('+e.target.value+'deg)';};
 function tick(now){if(running){current=Math.min(duration,current+(now-last)/1000*Number(document.getElementById('speed').value));if(current>=duration){running=false;play.textContent='Play';}render();}last=now;requestAnimationFrame(tick);}render();requestAnimationFrame(tick);
-</script></html>""".replace("FRAMES", payload)
+</script></html>"""
+
+
+def write_replay(capture: Path, output: Path) -> int:
+    """Write an HTML page replaying the frames at source and receive times;
+    returns the number of frames. Raises ValueError without camera frames or
+    for a frame that failed its integrity check."""
+    _, events = load_capture(capture)
+    frames = [e for e in events if e["type"] == "CameraSample"]
+    if not frames:
+        raise ValueError("Capture contains no camera frames")
+    rows = _frame_rows(capture, frames, output)
+    payload = json.dumps(rows).replace("<", "\\u003c")
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(html, encoding="utf-8")
+    output.write_text(REPLAY_PAGE.replace("FRAMES", payload), encoding="utf-8")
     return len(rows)
+
+
+def _frame_rows(
+    capture: Path, frames: list[dict[str, Any]], output: Path
+) -> list[dict[str, Any]]:
+    """Per frame: source and receive times (s from the first frame) and the
+    image path relative to the page.
+
+    Each stream's source clock is aligned at its first received frame, so later
+    differences show delivery lag growth without assuming the two clocks share
+    an epoch.
+    """
+    origin = frames[0]["received_monotonic_ns"]
+    starts: dict[Any, tuple[int, int]] = {}
+    rows = []
+    for index, e in enumerate(frames):
+        if e["file_check"] != "ok":
+            raise ValueError(f"Frame {index} failed integrity check: {e['file_check']}")
+        key = (e["session_id"], e["stream_id"])
+        starts.setdefault(key, (e["source_time_ns"], e["received_monotonic_ns"]))
+        source_start, receive_start = starts[key]
+        rows.append(
+            {
+                "index": index,
+                "source": (receive_start - origin + e["source_time_ns"] - source_start)
+                / 1e9,
+                "receive": (e["received_monotonic_ns"] - origin) / 1e9,
+                "url": quote(
+                    os.path.relpath(
+                        image_path(capture, e["image_path"]), output.resolve().parent
+                    )
+                ),
+                "session": e["session_id"],
+                "stream": e["stream_id"],
+            }
+        )
+    return rows

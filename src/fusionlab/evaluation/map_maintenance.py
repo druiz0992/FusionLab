@@ -215,6 +215,50 @@ def reference_age_summary(ages: Sequence[int | None] | None) -> dict[str, Any] |
     return {"median_frames": _median(known), "p90_frames": _percentile(known, 0.9)}
 
 
+class _ParallaxTracks:
+    """Per (segment, track): its first bearing, best angle against it so far,
+    when each threshold was first reached, and its lifetime (processed frames)."""
+
+    def __init__(self) -> None:
+        self.first: dict[tuple[int, int], tuple[int, Any]] = {}
+        self.best: dict[tuple[int, int], float] = {}
+        self.reached: dict[tuple[int, int], dict[float, int]] = {}
+        self.lifetime: dict[tuple[int, int], int] = {}
+
+    def observe(self, key: tuple[int, int], frame: int, bearing: Any) -> float:
+        """Add one unit world bearing seen at processed frame `frame`; the
+        track's best angle so far (degrees, 0 at its first observation)."""
+        import numpy as np
+
+        if key not in self.first:
+            self.first[key] = (frame, bearing)
+            self.best[key], self.reached[key], self.lifetime[key] = 0.0, {}, 0
+            return 0.0
+        self.lifetime[key] += 1
+        first_frame, first_bearing = self.first[key]
+        angle = float(np.degrees(np.arccos(np.clip(first_bearing @ bearing, -1, 1))))
+        self.best[key] = max(self.best[key], angle)
+        for threshold in PARALLAX_THRESHOLDS_DEG:
+            if angle >= threshold and threshold not in self.reached[key]:
+                self.reached[key][threshold] = frame - first_frame
+        return self.best[key]
+
+    def reach(self) -> dict[str, dict[str, Any]]:
+        """Per threshold: the share of tracks that reach it, and the median
+        number of processed frames they need."""
+        keys = list(self.best)
+        reach = {}
+        for threshold in PARALLAX_THRESHOLDS_DEG:
+            frames = [
+                self.reached[k][threshold] for k in keys if threshold in self.reached[k]
+            ]
+            reach[f"{threshold:g}"] = {
+                "track_share": len(frames) / len(keys) if keys else None,
+                "median_processed_frames_needed": _median(frames),
+            }
+        return reach
+
+
 def available_parallax(
     results: list[FrameResult], tracks: Path, calibration: dict[str, Any]
 ) -> dict[str, Any]:
@@ -229,10 +273,7 @@ def available_parallax(
 
     by_frame = {_frame_index(r): r for r in results}
     processed = {index: n for n, index in enumerate(sorted(by_frame))}
-    first: dict[tuple[int, int], tuple[int, Any]] = {}
-    best: dict[tuple[int, int], float] = {}
-    reached: dict[tuple[int, int], dict[float, int]] = {}
-    lifetime: dict[tuple[int, int], int] = {}
+    parallax = _ParallaxTracks()
     useful_per_frame, mapped_per_frame = [], []
     for index, frame in read_track_frames(tracks):
         result = by_frame.get(index)
@@ -244,34 +285,17 @@ def available_parallax(
         for track_id, ray in rays.items():
             bearing = rotation.T @ np.array([ray[0], ray[1], 1.0])
             bearing /= np.linalg.norm(bearing)
-            key = (result.segment, track_id)
-            if key not in first:
-                first[key] = (processed[index], bearing)
-                best[key], reached[key], lifetime[key] = 0.0, {}, 0
-                continue
-            lifetime[key] += 1
-            cosine = np.clip(first[key][1] @ bearing, -1, 1)
-            angle = float(np.degrees(np.arccos(cosine)))
-            best[key] = max(best[key], angle)
-            for threshold in PARALLAX_THRESHOLDS_DEG:
-                if angle >= threshold and threshold not in reached[key]:
-                    reached[key][threshold] = processed[index] - first[key][0]
-            useful += best[key] >= USEFUL_PARALLAX_DEG
+            best = parallax.observe(
+                (result.segment, track_id), processed[index], bearing
+            )
+            useful += best >= USEFUL_PARALLAX_DEG
         useful_per_frame.append(useful)
         mapped_per_frame.append(result.diagnostics["visible_landmarks"])
-    keys = list(best)
-    reach = {}
-    for threshold in PARALLAX_THRESHOLDS_DEG:
-        frames = [reached[k][threshold] for k in keys if threshold in reached[k]]
-        reach[f"{threshold:g}"] = {
-            "track_share": len(frames) / len(keys) if keys else None,
-            "median_processed_frames_needed": _median(frames),
-        }
     return {
-        "tracks": len(keys),
-        "median_lifetime_processed_frames": _median(lifetime.values()),
-        "p90_lifetime_processed_frames": _percentile(lifetime.values(), 0.9),
-        "reach": reach,
+        "tracks": len(parallax.best),
+        "median_lifetime_processed_frames": _median(parallax.lifetime.values()),
+        "p90_lifetime_processed_frames": _percentile(parallax.lifetime.values(), 0.9),
+        "reach": parallax.reach(),
         "per_tracking_frame": {
             "median_visible_with_useful_parallax": _median(useful_per_frame),
             "useful_parallax_deg": USEFUL_PARALLAX_DEG,
@@ -392,15 +416,6 @@ def diagnose_map(
 
 def render_report(report: dict[str, Any]) -> str:
     """A compact Markdown view of the numbers in `summary.json`."""
-    loss = report["loss_context"]
-    tri = report["triangulation"]
-    parallax = report["available_parallax"]
-    age = report["reference_age"]
-    segments = report["segments"]
-    before = ", ".join(
-        f"{k}: {v['median_visible_mapped']}"
-        for k, v in loss["visible_mapped_before_loss"].items()
-    )
     lines = [
         "# Map-maintenance diagnostics",
         "",
@@ -408,6 +423,25 @@ def render_report(report: dict[str, Any]) -> str:
         "",
         f"Configuration: `{json.dumps(report['configuration'])}`",
         "",
+        *_losses_section(report["loss_context"], report["segments"]),
+        "",
+        *_triangulation_section(report["triangulation"], report["reference_age"]),
+        "",
+        *_parallax_section(report["available_parallax"]),
+        "",
+        *_geometric_losses_section(report["geometric_losses"]),
+        *_reference_section(report["reference_tracker"]),
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _losses_section(loss: dict[str, Any], segments: dict[str, Any]) -> list[str]:
+    """Losses, segments, and visible versus mapped tracks around losses."""
+    before = ", ".join(
+        f"{k}: {v['median_visible_mapped']}"
+        for k, v in loss["visible_mapped_before_loss"].items()
+    )
+    return [
         "## Losses and segments",
         "",
         f"- Losses: {loss['losses']} {loss['failure_categories']}",
@@ -419,7 +453,14 @@ def render_report(report: dict[str, Any]) -> str:
         f"- While tracking (median): {loss['while_tracking']['median_visible_tracks']}"
         f" visible tracks, {loss['while_tracking']['median_visible_mapped']} mapped",
         f"- Visible mapped k frames before a loss (median): {before}",
-        "",
+    ]
+
+
+def _triangulation_section(
+    tri: dict[str, Any], age: dict[str, Any] | None
+) -> list[str]:
+    """Triangulation outcomes and the reference keyframe's age."""
+    return [
         "## Triangulation",
         "",
         f"- Candidates {tri['totals'].get('candidates', 0)}; low-parallax share "
@@ -434,7 +475,12 @@ def render_report(report: dict[str, Any]) -> str:
             if age
             else "not inferred for this policy"
         ),
-        "",
+    ]
+
+
+def _parallax_section(parallax: dict[str, Any]) -> list[str]:
+    """How much parallax tracks reach against their own first observation."""
+    lines = [
         "## Parallax available per track (vs. its first observation)",
         "",
         f"- Tracks: {parallax['tracks']}; lifetime median "
@@ -447,18 +493,24 @@ def render_report(report: dict[str, Any]) -> str:
             f"{values['median_processed_frames_needed']} frames (median)"
         )
     per_frame = parallax["per_tracking_frame"]
-    lines += [
+    lines.append(
         f"- Per tracking frame (median): {per_frame['median_visible_with_useful_parallax']}"
         f" visible tracks already offer ≥ {per_frame['useful_parallax_deg']:g}°; "
-        f"{per_frame['median_visible_mapped']} are mapped",
-        "",
+        f"{per_frame['median_visible_mapped']} are mapped"
+    )
+    return lines
+
+
+def _geometric_losses_section(rows: list[dict[str, Any]]) -> list[str]:
+    """A table of the PnP support at each geometric loss."""
+    lines = [
         "## Geometric losses (PnP support)",
         "",
         "| Frame | Category | Candidates | Inlier ratio | Recent (n @ px) "
         "| Older (n @ px) | Refinement passes |",
         "| ---: | --- | ---: | ---: | --- | --- | --- |",
     ]
-    for row in report["geometric_losses"]:
+    for row in rows:
         lines.append(
             f"| {row['frame_index']} | {row['category']} | {row['pnp_candidates']} | "
             f"{_fmt(row['pnp_inlier_ratio'])} | {row['recent_landmarks']} @ "
@@ -466,17 +518,21 @@ def render_report(report: dict[str, Any]) -> str:
             f"{_fmt(row['older_median_error_px'])} | "
             f"{row['refinement_would_pass_same_gates']} |"
         )
-    reference = report["reference_tracker"]
-    if reference:
-        lines += [
-            "",
-            "## External reference tracker",
-            "",
-            "Losses while the reference tracker was tracking: "
-            f"{reference['losses_while_reference_tracking']} / "
-            f"{len(reference['losses'])}.",
-        ]
-    return "\n".join(lines) + "\n"
+    return lines
+
+
+def _reference_section(reference: dict[str, Any] | None) -> list[str]:
+    """Losses while an external tracker was tracking, when one was given."""
+    if not reference:
+        return []
+    return [
+        "",
+        "## External reference tracker",
+        "",
+        "Losses while the reference tracker was tracking: "
+        f"{reference['losses_while_reference_tracking']} / "
+        f"{len(reference['losses'])}.",
+    ]
 
 
 def _fmt(value: object) -> str:

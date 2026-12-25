@@ -60,22 +60,9 @@ def run_odometry(
     with ExitStack() as resources:
         if viewer_factory is not None:
             viewer = resources.enter_context(viewer_factory())
-        counts: dict[str, int] = {}
-        processed = 0
         replay = OdometryReplay(viewer, tracks) if viewer else None
-        with (output / "poses.jsonl").open("x") as out:
-            for index, row in read_track_frames(tracks):
-                if index % stride:
-                    continue
-                result = replace(tracker.process(row), frame_index=index)
-                out.write(json.dumps(result.to_json(), allow_nan=False) + "\n")
-                status = result.status.value
-                counts[status] = counts.get(status, 0) + 1
-                processed += 1
-                if replay is not None:
-                    replay.publish(row, result, index)
-                if max_frames is not None and processed >= max_frames:
-                    break
+        counts = _process_frames(tracker, tracks, output, stride, max_frames, replay)
+        processed = sum(counts.values())
         if not processed:
             raise ValueError("No tracking frames")
         diagnosis = write_failure_report(output)
@@ -107,3 +94,32 @@ def run_odometry(
         }
         (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
+
+
+def _process_frames(
+    tracker: MonocularOdometry,
+    tracks: Path,
+    output: Path,
+    stride: int,
+    max_frames: int | None,
+    replay: OdometryReplay | None,
+) -> dict[str, int]:
+    """Feed every `stride`-th tracking frame (at most `max_frames`) to the
+    estimator, write each result to `poses.jsonl`, and show it in the viewer
+    replay; returns how many frames ended in each status."""
+    counts: dict[str, int] = {}
+    processed = 0
+    with (output / "poses.jsonl").open("x") as out:
+        for index, row in read_track_frames(tracks):
+            if index % stride:
+                continue
+            result = replace(tracker.process(row), frame_index=index)
+            out.write(json.dumps(result.to_json(), allow_nan=False) + "\n")
+            status = result.status.value
+            counts[status] = counts.get(status, 0) + 1
+            processed += 1
+            if replay is not None:
+                replay.publish(row, result, index)
+            if max_frames is not None and processed >= max_frames:
+                break
+    return counts

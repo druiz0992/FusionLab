@@ -1,10 +1,10 @@
 """Gyroscope integration using body-frame increments and Hamilton quaternions."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from math import acos, cos, degrees, isfinite, sin, sqrt
 from pathlib import Path
 from statistics import mean
-from typing import Iterable
+from typing import Any, Iterable
 
 from sensor_stream import ImuSample
 from sensor_stream.models import Quaternion
@@ -90,11 +90,7 @@ def integrate(
             raise ValueError("Gyroscope values must be finite")
         key = (sample.session_id, sample.stream_id)
         state = states.get(key)
-        reference = (
-            normalize(sample.orientation) if sample.orientation is not None else None
-        )
-        if reference is not None and inverse_reference:
-            reference = conjugate(reference)
+        reference = _reference(sample, inverse_reference)
         dt_s = (sample.source_time_ns - state[0].source_time_ns) / 1e9 if state else 0
         # Unknown motion across gaps cannot be integrated safely. Restart the
         # relative comparison rather than joining disconnected trajectory pieces.
@@ -103,32 +99,10 @@ def integrate(
             orientation, initial_reference, segment = IDENTITY, reference, segment_count
         else:
             previous, orientation, initial_reference, segment = state
-            # Midpoint angular velocity gives a body-frame rotation vector.
-            rotation = tuple(
-                (a + b) * 0.5 * dt_s
-                for a, b in zip(previous.angular_velocity, sample.angular_velocity)
-            )
-            rotation_angle = sqrt(sum(x * x for x in rotation))
-            # Quaternion exponential; sin(theta/2)/theta tends to 1/2 at zero.
-            quaternion_scale = (
-                sin(rotation_angle / 2) / rotation_angle
-                if rotation_angle > 1e-12
-                else 0.5
-            )
-            delta_orientation = (
-                rotation[0] * quaternion_scale,
-                rotation[1] * quaternion_scale,
-                rotation[2] * quaternion_scale,
-                cos(rotation_angle / 2),
-            )
             # Right multiplication composes a body-frame increment.
-            orientation = normalize(multiply(orientation, delta_orientation))
-        # Remove the initial reference attitude so both curves start at identity.
-        relative = (
-            normalize(multiply(conjugate(initial_reference), reference))
-            if initial_reference is not None and reference is not None
-            else None
-        )
+            increment = _gyro_increment(previous, sample, dt_s)
+            orientation = normalize(multiply(orientation, increment))
+        relative = _relative(initial_reference, reference)
         results.append(
             OrientationEstimate(
                 sample.session_id,
@@ -144,6 +118,46 @@ def integrate(
         # Carry this state into the next sample from the same session and stream.
         states[key] = (sample, orientation, initial_reference, segment)
     return results
+
+
+def _reference(sample: ImuSample, inverse_reference: bool) -> Quaternion | None:
+    """The phone's normalized attitude (body-to-world, or inverted), if any."""
+    if sample.orientation is None:
+        return None
+    reference = normalize(sample.orientation)
+    return conjugate(reference) if inverse_reference else reference
+
+
+def _gyro_increment(previous: ImuSample, sample: ImuSample, dt_s: float) -> Quaternion:
+    """Body-frame rotation over `dt_s` from the midpoint angular velocity.
+
+    The quaternion exponential of the rotation vector θ: (θ̂ sin(|θ|/2),
+    cos(|θ|/2)), where sin(|θ|/2)/|θ| tends to 1/2 at zero.
+    """
+    rotation = tuple(
+        (a + b) * 0.5 * dt_s
+        for a, b in zip(previous.angular_velocity, sample.angular_velocity)
+    )
+    rotation_angle = sqrt(sum(x * x for x in rotation))
+    quaternion_scale = (
+        sin(rotation_angle / 2) / rotation_angle if rotation_angle > 1e-12 else 0.5
+    )
+    return (
+        rotation[0] * quaternion_scale,
+        rotation[1] * quaternion_scale,
+        rotation[2] * quaternion_scale,
+        cos(rotation_angle / 2),
+    )
+
+
+def _relative(
+    initial_reference: Quaternion | None, reference: Quaternion | None
+) -> Quaternion | None:
+    """The phone attitude relative to its segment start, so both curves start
+    at identity; None when either is missing."""
+    if initial_reference is None or reference is None:
+        return None
+    return normalize(multiply(conjugate(initial_reference), reference))
 
 
 def summary(estimates: list[OrientationEstimate]) -> dict:
@@ -177,31 +191,7 @@ def plot(estimates: list[OrientationEstimate], output: Path) -> None:
     # Draw segments separately so plots never connect across integration resets.
     for segment in sorted({e.segment for e in estimates}):
         rows = [e for e in estimates if e.segment == segment]
-        t = [(e.received_monotonic_ns - origin) / 1e9 for e in rows]
-        axes[0].plot(
-            t,
-            [angle(IDENTITY, e.orientation) for e in rows],
-            color="tab:blue",
-            label="gyro" if segment == 1 else None,
-        )
-        axes[0].plot(
-            t,
-            [
-                (
-                    angle(IDENTITY, e.reference_orientation)
-                    if e.reference_orientation is not None
-                    else float("nan")
-                )
-                for e in rows
-            ],
-            color="tab:orange",
-            label="phone" if segment == 1 else None,
-        )
-        axes[1].plot(
-            t,
-            [e.error_deg if e.error_deg is not None else float("nan") for e in rows],
-            color="tab:red",
-        )
+        _plot_segment(axes, rows, origin, labelled=segment == 1)
     axes[0].set_ylabel("Change from segment start (°)\nunsigned, 0–180°")
     axes[1].set_ylabel("Relative orientation difference (°)")
     axes[1].set_xlabel("Recorded laptop receive time (s)")
@@ -212,3 +202,36 @@ def plot(estimates: list[OrientationEstimate], output: Path) -> None:
     figure.tight_layout()
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=150)
+
+
+def _plot_segment(
+    axes: Any, rows: list[OrientationEstimate], origin: int, *, labelled: bool
+) -> None:
+    """One segment: gyro and phone rotation from the start, and their
+    difference (NaN where the phone gave no attitude)."""
+    nan = float("nan")
+    t = [(e.received_monotonic_ns - origin) / 1e9 for e in rows]
+    axes[0].plot(
+        t,
+        [angle(IDENTITY, e.orientation) for e in rows],
+        color="tab:blue",
+        label="gyro" if labelled else None,
+    )
+    axes[0].plot(
+        t,
+        [
+            (
+                angle(IDENTITY, e.reference_orientation)
+                if e.reference_orientation is not None
+                else nan
+            )
+            for e in rows
+        ],
+        color="tab:orange",
+        label="phone" if labelled else None,
+    )
+    axes[1].plot(
+        t,
+        [e.error_deg if e.error_deg is not None else nan for e in rows],
+        color="tab:red",
+    )

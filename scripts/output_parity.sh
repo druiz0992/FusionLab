@@ -11,8 +11,12 @@
 #   WORK_DIR       new scratch directory for outputs (not under data/)
 #
 # Paths that name the output directory are normalized before comparing.
-# Known nondeterminism (not covered here): checkerboard.pdf CreationDate and
-# ~1e-10 OpenCV calibration noise. SVG dates and element IDs are pinned below.
+# Also covered: diagnose-map, capture inspection (sensor-stream inspect,
+# analyze-depth, replay-camera), calibration target/fit/validation, the IMU
+# orientation and dead-reckoning baselines, and the viewer export (visualize).
+# Known nondeterminism: checkerboard.pdf CreationDate (skipped below) and
+# OpenCV calibration noise (compared with a tolerance below). SVG dates and
+# element IDs are pinned below.
 set -euo pipefail
 reference=$(realpath "$1"); candidate=$(realpath "$2"); work=$3
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,6 +46,35 @@ run_suite() {
         --stride 1 --seed 0 --output-dir "$out/euroc_vo" > "$out/euroc_vo.stdout"
     $py evaluate-trajectory "$out/euroc_vo" --groundtruth "$out/euroc/groundtruth.json" \
         --output-dir "$out/euroc_eval" > "$out/euroc_eval.stdout"
+    $py diagnose-map "$out/local_ba" --tracks "$tracks" --calibration "$calibration" \
+        --output-dir "$out/map" > "$out/map.stdout"
+    run_inspection "$src" "$out"
+}
+
+# Capture inspection, calibration, IMU baselines and the viewer export, on small
+# archived recordings (data/README.md).
+run_inspection() {
+    local src=$1 out=$2
+    local env_="env PYTHONPATH=$src MPLBACKEND=Agg MPLCONFIGDIR=$work/mplconfig SOURCE_DATE_EPOCH=0 $root/.venv/bin/python"
+    local py="$env_ -m fusionlab" ss="$env_ -m sensor_stream" archive=$root/data/archive
+    local cap=$archive/sensor_validation/rgb_depth_imu_usb/20261017T135543.510290Z-5d1bb1d1
+    local gps=$archive/sensor_validation/gps_stationary/20261017T125220.359684Z-fb8c8f5e
+    local imu=$archive/sensor_validation/stand/20261017T103705.799161Z-5e2ee2c0
+    local slide=$archive/sensor_validation/slide_30cm/20261017T122557.998465Z-fef96df9
+    local board=$root/data/sessions/rgb_calibration/20261018T071611.049465Z-3cb5f83c
+    local second=$archive/calibration/20261018T071254.770740Z-aeef5133
+    $ss inspect "$cap" --plot --plot-output "$out/inspect_cap.png" > "$out/inspect_cap.stdout"
+    $ss inspect "$gps" --plot --plot-output "$out/inspect_gps.png" > "$out/inspect_gps.stdout"
+    $ss analyze-depth "$cap" --output-dir "$out/depth" --plot > "$out/depth.stdout"
+    $ss replay-camera "$cap" --output "$out/replay.html" > "$out/replay.stdout"
+    $py orientation "$imu" --plot --plot-output "$out/orientation.png" \
+        --output "$out/orientation.jsonl" --export-log "$out/orientation_log" > "$out/orientation.stdout"
+    $py dead-reckoning "$slide" --acceleration-unit g --bias-interval 0 1 --plot \
+        --plot-output "$out/dr.png" --export-log "$out/dr_log" > "$out/dr.stdout"
+    $py visualize "$cap" --export-log "$out/visualize_log" --depth-metres-per-unit 0.001 > "$out/visualize.stdout"
+    $py calibration-target --output-dir "$out/target" > "$out/target.stdout"
+    $py calibrate-camera "$board" --square-mm 25 --stride 40 --output-dir "$out/calib" > "$out/calib.stdout"
+    $py validate-calibration "$second" "$out/calib/calibration.json" --output-dir "$out/calib_val" > "$out/calib_val.stdout"
 }
 
 [ -e "$work" ] && { echo "WORK_DIR must be new: $work" >&2; exit 2; }
@@ -51,14 +84,40 @@ echo "svg.hashsalt: output-parity" > "$work/mplconfig/matplotlibrc"
 "$root/.venv/bin/python" "$root/scripts/make_synthetic_euroc.py" "$work/euroc_source"
 run_suite "$reference" "$work/reference"
 run_suite "$candidate" "$work/candidate"
+# Calibration outputs vary between identical runs (OpenCV threading): about
+# 1e-11 relative in the intrinsics, up to ~3e-6 in the float32 per-view errors.
+# Compare their text with every number (and the SHA-256 of the noisy
+# calibration file) replaced, and the numbers to 1e-4.
+same_within_noise() {
+    "$root/.venv/bin/python" - "$1" "$2" "$work" <<'PY'
+import re, sys
+from math import isclose
+work = sys.argv[3]
+texts = [
+    re.sub(
+        r"[0-9a-f]{64}",
+        "SHA256",
+        open(path).read().replace(f"{work}/reference", "OUT").replace(f"{work}/candidate", "OUT"),
+    )
+    for path in sys.argv[1:3]
+]
+number = r"-?\d+\.\d+(?:[eE][-+]?\d+)?"
+if re.sub(number, "#", texts[0]) != re.sub(number, "#", texts[1]):
+    sys.exit(1)
+pairs = zip(re.findall(number, texts[0]), re.findall(number, texts[1]))
+sys.exit(0 if all(isclose(float(a), float(b), rel_tol=1e-4, abs_tol=1e-6) for a, b in pairs) else 1)
+PY
+}
 compared=0; differing=0
 while IFS= read -r file; do
     compared=$((compared + 1))
     if ! cmp -s "$work/reference/$file" "$work/candidate/$file" \
         && ! diff -q <(sed "s|$work/reference|OUT|g" "$work/reference/$file") \
-                     <(sed "s|$work/candidate|OUT|g" "$work/candidate/$file") > /dev/null; then
+                     <(sed "s|$work/candidate|OUT|g" "$work/candidate/$file") > /dev/null \
+        && ! { [[ $file == ./calib* ]] \
+               && same_within_noise "$work/reference/$file" "$work/candidate/$file"; }; then
         echo "DIFFERS: $file"; differing=$((differing + 1))
     fi
-done < <(cd "$work/reference" && find . -type f | sort)
+done < <(cd "$work/reference" && find . -type f ! -name checkerboard.pdf | sort)
 echo "$compared files compared, $differing differ"
 [ "$differing" -eq 0 ]

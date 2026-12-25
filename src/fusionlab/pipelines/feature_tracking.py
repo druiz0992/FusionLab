@@ -71,31 +71,17 @@ def track_capture(
             viewer = resources.enter_context(viewer_factory())
         publisher = TrackingPublisher(viewer) if viewer else None
         selection = _StreamSelection(stream_id)
-        count = tracked_total = rejected_total = 0
-        with (
-            (output / "tracks.jsonl").open("x") as out,
-            (capture / "events.jsonl").open() as events,
-        ):
-            for line in events:
-                event = json.loads(line)
-                if not selection.accepts(event):
-                    continue
-                row, overlay_jpeg, overlay_size = _track_event(
-                    tracker, capture, event, config, display_rotation, count
-                )
-                overlay = f"overlays/{count:06d}.jpg"
-                (output / overlay).write_bytes(overlay_jpeg)
-                row["overlay_path"] = overlay
-                # Parsing into the typed record validates the row before writing.
-                frame = TrackFrame.from_json(row)
-                out.write(json.dumps(frame.to_json(), allow_nan=False) + "\n")
-                if publisher:
-                    publisher.publish(row, event, overlay_jpeg, overlay_size)
-                count += 1
-                tracked_total += row["tracked"]
-                rejected_total += row["rejected_flow"] + row["rejected_geometry"]
-                if max_frames is not None and count >= max_frames:
-                    break
+        totals = _track_stream(
+            tracker,
+            capture,
+            output,
+            selection,
+            publisher,
+            config=config,
+            display_rotation=display_rotation,
+            max_frames=max_frames,
+        )
+        count, tracked_total, rejected_total = totals
         if not count:
             raise ValueError("No camera frames for selected stream")
         report = {
@@ -111,6 +97,48 @@ def track_capture(
         }
         (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
+
+
+def _track_stream(
+    tracker: FeatureTracker,
+    capture: Path,
+    output: Path,
+    selection: _StreamSelection,
+    publisher: TrackingPublisher | None,
+    *,
+    config: TrackingConfig,
+    display_rotation: int,
+    max_frames: int | None,
+) -> tuple[int, int, int]:
+    """Track the selected stream's frames (at most `max_frames`), writing
+    `tracks.jsonl` and overlay JPEGs; returns (frames, tracks kept in total,
+    correspondences rejected in total)."""
+    count = tracked_total = rejected_total = 0
+    with (
+        (output / "tracks.jsonl").open("x") as out,
+        (capture / "events.jsonl").open() as events,
+    ):
+        for line in events:
+            event = json.loads(line)
+            if not selection.accepts(event):
+                continue
+            row, overlay_jpeg, overlay_size = _track_event(
+                tracker, capture, event, config, display_rotation, count
+            )
+            overlay = f"overlays/{count:06d}.jpg"
+            (output / overlay).write_bytes(overlay_jpeg)
+            row["overlay_path"] = overlay
+            # Parsing into the typed record validates the row before writing.
+            frame = TrackFrame.from_json(row)
+            out.write(json.dumps(frame.to_json(), allow_nan=False) + "\n")
+            if publisher:
+                publisher.publish(row, event, overlay_jpeg, overlay_size)
+            count += 1
+            tracked_total += row["tracked"]
+            rejected_total += row["rejected_flow"] + row["rejected_geometry"]
+            if max_frames is not None and count >= max_frames:
+                break
+    return count, tracked_total, rejected_total
 
 
 class _StreamSelection:

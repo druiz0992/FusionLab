@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from math import isfinite
+from typing import Any
 
 from . import (
     ImuSample,
@@ -88,53 +89,19 @@ async def _consume(
     source: SensorStreamSource,
     recorder: SessionRecorder | None,
 ) -> None:
+    """Receive until the source ends: record, preview and print events, and
+    report statistics, concurrently; every task is cancelled and awaited (and
+    the preview window closed) on the way out."""
     preview = None
     if getattr(args, "live", False):
         from .live import LiveCameraPreview
 
         preview = LiveCameraPreview(source.stats, args.display_rotation)
-    if getattr(args, "transport", "wifi") == "usb":
-        print(f"Waiting for SensorStream USB device on port {source.port}", flush=True)
-    else:
-        print(
-            f"Listening on {args.host}:{source.port}; waiting for SensorStream",
-            flush=True,
-        )
-    if recorder:
-        print(f"Recording to {recorder.path.resolve()}", flush=True)
-
-    async def report() -> None:
-        """Print receiver statistics to stderr once per second."""
-        while True:
-            await asyncio.sleep(1)
-            print(
-                json.dumps({"stats": asdict(source.stats())}),
-                file=sys.stderr,
-                flush=True,
-            )
-
-    async def consume() -> None:
-        """Hand each received event to the preview and the recorder, if any."""
-        async for event in source.events():
-            if preview and isinstance(event, CameraSample):
-                preview.submit(event)
-            if recorder:
-                await _write_recording(recorder, event)
-            if (
-                not isinstance(event, (ImuSample, GpsSample, CameraSample, DepthSample))
-                or args.print_samples
-            ):
-                data = asdict(event)
-                if isinstance(event, CameraSample):
-                    data["image_size_bytes"] = len(data.pop("image_data"))
-                if isinstance(event, DepthSample):
-                    data["depth_size_bytes"] = len(data.pop("depth_data"))
-                print(json.dumps({"type": type(event).__name__, **data}), flush=True)
-
-    # Run status reporting, event consumption and optional preview concurrently.
-    # Their cleanup below cancels and awaits each task before closing the window.
-    reporter = asyncio.create_task(report())
-    consumer = asyncio.create_task(consume())
+    _announce(args, source, recorder)
+    reporter = asyncio.create_task(_report_stats(source))
+    consumer = asyncio.create_task(
+        _handle_events(source, preview, recorder, args.print_samples)
+    )
     rendering = asyncio.create_task(preview.run()) if preview else None
     try:
         if rendering:
@@ -146,21 +113,73 @@ async def _consume(
         else:
             await consumer
     finally:
-        reporter.cancel()
-        consumer.cancel()
-        if rendering:
-            rendering.cancel()
-        await asyncio.gather(
-            reporter,
-            consumer,
-            *([rendering] if rendering else []),
-            return_exceptions=True,
-        )
+        tasks = [reporter, consumer, *([rendering] if rendering else [])]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if preview:
             preview.close()
 
 
+def _announce(
+    args: argparse.Namespace,
+    source: SensorStreamSource,
+    recorder: SessionRecorder | None,
+) -> None:
+    """Say where the receiver is waiting, and where it records."""
+    if getattr(args, "transport", "wifi") == "usb":
+        print(f"Waiting for SensorStream USB device on port {source.port}", flush=True)
+    else:
+        print(
+            f"Listening on {args.host}:{source.port}; waiting for SensorStream",
+            flush=True,
+        )
+    if recorder:
+        print(f"Recording to {recorder.path.resolve()}", flush=True)
+
+
+async def _report_stats(source: SensorStreamSource) -> None:
+    """Print receiver statistics to stderr once per second."""
+    while True:
+        await asyncio.sleep(1)
+        print(
+            json.dumps({"stats": asdict(source.stats())}),
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+async def _handle_events(
+    source: SensorStreamSource,
+    preview: Any,
+    recorder: SessionRecorder | None,
+    print_samples: bool,
+) -> None:
+    """Hand each received event to the preview and the recorder, if any, and
+    print control events (and samples with `print_samples`)."""
+    async for event in source.events():
+        if preview and isinstance(event, CameraSample):
+            preview.submit(event)
+        if recorder:
+            await _write_recording(recorder, event)
+        if print_samples or not isinstance(
+            event, (ImuSample, GpsSample, CameraSample, DepthSample)
+        ):
+            _print_event(event)
+
+
+def _print_event(event: SensorEvent) -> None:
+    """One event as a JSON line; image and depth bytes as their sizes."""
+    data = asdict(event)
+    if isinstance(event, CameraSample):
+        data["image_size_bytes"] = len(data.pop("image_data"))
+    if isinstance(event, DepthSample):
+        data["depth_size_bytes"] = len(data.pop("depth_data"))
+    print(json.dumps({"type": type(event).__name__, **data}), flush=True)
+
+
 def _positive_seconds(value: str) -> float:
+    """argparse type: a finite, positive number (raises ArgumentTypeError)."""
     try:
         seconds = float(value)
     except ValueError as exc:
@@ -174,12 +193,33 @@ def _positive_seconds(value: str) -> float:
     return seconds
 
 
-def main() -> None:
-    """Parse `sensor-stream` arguments and run the chosen command."""
+def build_parser() -> argparse.ArgumentParser:
+    """The `sensor-stream` parser; each command binds its handler."""
     parser = argparse.ArgumentParser(
         description="Receive SensorStream IMU and GPS data without ROS2"
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    _add_listen(commands)
+    _add_inspect(commands)
+    _add_replay_camera(commands)
+    _add_analyze_depth(commands)
+    return parser
+
+
+def main() -> None:
+    """Parse `sensor-stream` arguments and run the chosen command."""
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.handler(args)
+    except KeyboardInterrupt:
+        pass
+    except (OSError, ValueError, SensorStreamError) as exc:
+        parser.exit(1, f"sensor-stream: {exc}\n")
+
+
+def _add_listen(commands: Any) -> None:
+    """`listen`: receive (and optionally record and preview) live data."""
     listen = commands.add_parser("listen", help="Start the Wi-Fi TCP receiver")
     listen.add_argument("--host", default="0.0.0.0")
     listen.add_argument("--transport", choices=("wifi", "usb"), default="wifi")
@@ -198,6 +238,12 @@ def main() -> None:
         "--overflow-policy", choices=("raise", "drop_oldest"), default="raise"
     )
     listen.add_argument("--print-samples", action="store_true")
+    _add_listen_outputs(listen)
+    listen.set_defaults(handler=lambda args: asyncio.run(_listen(args)))
+
+
+def _add_listen_outputs(listen: argparse.ArgumentParser) -> None:
+    """`listen` options for the preview, the duration and the recording."""
     listen.add_argument(
         "--live", action="store_true", help="Open a live RGB camera preview window"
     )
@@ -225,6 +271,10 @@ def main() -> None:
         default=Path("data/sessions"),
         help="Recording root (default: data/sessions; requires --record)",
     )
+
+
+def _add_inspect(commands: Any) -> None:
+    """`inspect`: summarize a capture, optionally with a plot."""
     inspect = commands.add_parser("inspect", help="Summarize a recorded capture")
     inspect.add_argument(
         "capture", type=Path, help="Folder containing metadata.json and events.jsonl"
@@ -235,6 +285,23 @@ def main() -> None:
     inspect.add_argument(
         "--plot-output", type=Path, help="Save plot at this path (implies --plot)"
     )
+    inspect.set_defaults(handler=_run_inspect)
+
+
+def _run_inspect(args: argparse.Namespace) -> None:
+    """Print the capture summary; save the plot when asked."""
+    from .inspection import load_capture, summarize, plot_capture
+
+    metadata, events = load_capture(args.capture)
+    print(json.dumps(summarize(metadata, events), indent=2))
+    if args.plot or args.plot_output:
+        output = args.plot_output or args.capture / "analysis.png"
+        plot_capture(events, output, capture=args.capture)
+        print(f"Plot saved to {output.resolve()}", file=sys.stderr)
+
+
+def _add_replay_camera(commands: Any) -> None:
+    """`replay-camera`: an HTML page replaying source against receive timing."""
     replay_camera = commands.add_parser(
         "replay-camera",
         help="Create a browser replay comparing source and receive timing",
@@ -243,6 +310,22 @@ def main() -> None:
     replay_camera.add_argument(
         "--output", type=Path, help="HTML output (default: capture/camera_replay.html)"
     )
+    replay_camera.set_defaults(handler=_run_replay_camera)
+
+
+def _run_replay_camera(args: argparse.Namespace) -> None:
+    """Write the replay page and say where it is."""
+    from .inspection.camera_replay import write_replay
+
+    output = args.output or args.capture / "camera_replay.html"
+    count = write_replay(args.capture, output)
+    print(
+        f"Replay created for {count} frames: {output.resolve()}\nOpen this HTML file in your browser."
+    )
+
+
+def _add_analyze_depth(commands: Any) -> None:
+    """`analyze-depth`: raw depth validity and timestamp-paired RGB edges."""
     depth_analysis = commands.add_parser(
         "analyze-depth",
         help="Analyze raw depth validity and timestamp-paired RGB edges",
@@ -260,42 +343,21 @@ def main() -> None:
         help="Depth discontinuity threshold in raw units (default 100)",
     )
     depth_analysis.add_argument("--plot", action="store_true")
-    args = parser.parse_args()
-    try:
-        if args.command == "analyze-depth":
-            from .inspection.depth_analysis import analyze
+    depth_analysis.set_defaults(handler=_run_analyze_depth)
 
-            output = args.output_dir or args.capture / "depth_analysis"
-            report = analyze(
-                args.capture,
-                output,
-                tolerance_ms=args.tolerance_ms,
-                camera_stream=args.camera_stream,
-                edge_threshold=args.edge_threshold,
-                plots=args.plot,
-            )
-            print(json.dumps(report, indent=2))
-            print(f"Analysis saved to {output.resolve()}", file=sys.stderr)
-        elif args.command == "replay-camera":
-            from .inspection.camera_replay import write_replay
 
-            output = args.output or args.capture / "camera_replay.html"
-            count = write_replay(args.capture, output)
-            print(
-                f"Replay created for {count} frames: {output.resolve()}\nOpen this HTML file in your browser."
-            )
-        elif args.command == "inspect":
-            from .inspection import load_capture, summarize, plot_capture
+def _run_analyze_depth(args: argparse.Namespace) -> None:
+    """Run the depth analysis, print its report and where it was saved."""
+    from .inspection.depth_analysis import analyze
 
-            metadata, events = load_capture(args.capture)
-            print(json.dumps(summarize(metadata, events), indent=2))
-            if args.plot or args.plot_output:
-                output = args.plot_output or args.capture / "analysis.png"
-                plot_capture(events, output, capture=args.capture)
-                print(f"Plot saved to {output.resolve()}", file=sys.stderr)
-        else:
-            asyncio.run(_listen(args))
-    except KeyboardInterrupt:
-        pass
-    except (OSError, ValueError, SensorStreamError) as exc:
-        parser.exit(1, f"sensor-stream: {exc}\n")
+    output = args.output_dir or args.capture / "depth_analysis"
+    report = analyze(
+        args.capture,
+        output,
+        tolerance_ms=args.tolerance_ms,
+        camera_stream=args.camera_stream,
+        edge_threshold=args.edge_threshold,
+        plots=args.plot,
+    )
+    print(json.dumps(report, indent=2))
+    print(f"Analysis saved to {output.resolve()}", file=sys.stderr)

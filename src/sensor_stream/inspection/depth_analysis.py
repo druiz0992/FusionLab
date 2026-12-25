@@ -20,6 +20,10 @@ DEPTH_ANALYSIS_INTERPRETATION = (
 )
 
 
+# Gray-level step (0–255) that counts as an RGB edge in the edge check.
+RGB_EDGE_THRESHOLD = 20
+
+
 def pair_frames(
     depth: list[dict], cameras: list[dict], tolerance_ms: float
 ) -> tuple[list[dict], int]:
@@ -72,9 +76,10 @@ def analyze(
     edge_threshold: float = 100.0,
     plots: bool = False,
 ) -> dict:
-    """Depth validity statistics and RGB-depth timing for a capture; saves a report."""
+    """Depth validity statistics and RGB-depth timing for a capture; saves
+    `summary.json` and `pairs.jsonl` (and the plots) into `output`."""
     try:
-        import numpy as np
+        import numpy  # noqa: F401
     except ImportError as exc:
         raise ValueError('Depth analysis requires pip install -e ".[plot]"') from exc
     if not isfinite(edge_threshold) or edge_threshold <= 0:
@@ -90,83 +95,131 @@ def analyze(
     if not depth:
         raise ValueError("No depth frames in capture")
     pairs, unmatched = pair_frames(depth, cameras, tolerance_ms)
-    # Per stream layout: [zero-pixel counts, max-value counts, frames].
-    maps: dict[tuple[Any, ...], list[Any]] = {}
-    totals: Counter[str] = Counter()
-    failures = []
-    for e in depth:
-        if e.get("file_check") != "ok" or e.get("depth_check") != "ok":
-            failures.append(
+    statistics = _PixelStatistics()
+    for event in depth:
+        statistics.add(capture, event)
+    report = _report(depth, cameras, statistics, pairs, unmatched, tolerance_ms)
+    report["depth_edge_threshold_raw"] = edge_threshold
+    report["interpretation"] = DEPTH_ANALYSIS_INTERPRETATION
+    if plots:
+        report["sampled_edge_checks"] = _plots(
+            capture, output, statistics.maps, pairs, edge_threshold
+        )
+    _write_outputs(output, report, pairs)
+    return report
+
+
+class _PixelStatistics:
+    """Raw depth value counts over every readable frame, and per-pixel
+    zero / 65535 frequency maps per stream layout."""
+
+    def __init__(self) -> None:
+        self.totals: Counter[str] = Counter()
+        # Per (session, stream, width, height, encoding): [zero-pixel counts,
+        # 65535 counts, frames]; only compatible layouts share a map.
+        self.maps: dict[tuple[Any, ...], list[Any]] = {}
+        self.failures: list[dict[str, Any]] = []
+
+    def add(self, capture: Path, event: dict[str, Any]) -> None:
+        """Count one depth frame; record it as a failure if it did not pass
+        the capture's file and depth checks."""
+        import numpy as np
+
+        if event.get("file_check") != "ok" or event.get("depth_check") != "ok":
+            self.failures.append(
                 {
-                    "path": e["image_path"],
-                    "file_check": e.get("file_check"),
-                    "depth_check": e.get("depth_check"),
+                    "path": event["image_path"],
+                    "file_check": event.get("file_check"),
+                    "depth_check": event.get("depth_check"),
                 }
             )
-            continue
-        values = np.asarray(depth_values(capture, e), dtype=float).reshape(
-            e["height"], e["width"]
+            return
+        values = np.asarray(depth_values(capture, event), dtype=float).reshape(
+            event["height"], event["width"]
         )
         finite = np.isfinite(values)
         zero = finite & (values == 0)
-        negative = finite & (values < 0)
         maximum = (
             (values == 65535)
-            if e["encoding"].lower() == "16uc1"
+            if event["encoding"].lower() == "16uc1"
             else np.zeros(values.shape, dtype=bool)
         )
-        totals.update(
+        self.totals.update(
             pixels=values.size,
             zero=int(zero.sum()),
-            negative=int(negative.sum()),
+            negative=int((finite & (values < 0)).sum()),
             nonfinite=int((~finite).sum()),
             uint16_max=int(maximum.sum()),
             frames=1,
         )
-        # Accumulate pixel-frequency maps only for compatible stream/image layouts.
-        key = (e["session_id"], e["stream_id"], e["width"], e["height"], e["encoding"])
-        if key not in maps:
-            maps[key] = [np.zeros(values.shape), np.zeros(values.shape), 0]
-        maps[key][0] += zero
-        maps[key][1] += maximum
-        maps[key][2] += 1
+        key = tuple(
+            event[k] for k in ("session_id", "stream_id", "width", "height", "encoding")
+        )
+        if key not in self.maps:
+            self.maps[key] = [np.zeros(values.shape), np.zeros(values.shape), 0]
+        self.maps[key][0] += zero
+        self.maps[key][1] += maximum
+        self.maps[key][2] += 1
+
+
+def _report(
+    depth: list[dict[str, Any]],
+    cameras: list[dict[str, Any]],
+    statistics: _PixelStatistics,
+    pairs: list[dict[str, Any]],
+    unmatched: int,
+    tolerance_ms: float,
+) -> dict[str, Any]:
+    """`summary.json` up to the edge threshold: counts, failures, pairing."""
+    totals = statistics.totals
     deltas = [p["camera_minus_depth_ms"] for p in pairs]
     reused = len(pairs) - len(
         {(p["camera"]["stream_id"], p["camera"]["image_path"]) for p in pairs}
     )
-    report = {
+    signed, absolute = _offset_statistics(deltas)
+    return {
         "depth_frames": len(depth),
         "rgb_frames": len(cameras),
         "analyzed_counts": dict(totals),
         "zero_fraction": (
             totals["zero"] / totals["pixels"] if totals["pixels"] else None
         ),
-        "frame_failures": failures,
+        "frame_failures": statistics.failures,
         "pairing_tolerance_ms": tolerance_ms,
         "paired_depth_frames": len(pairs),
         "unmatched_depth_frames": unmatched,
         "rgb_reuses": reused,
-        "signed_offset_ms": (
-            {"min": min(deltas), "median": float(np.median(deltas)), "max": max(deltas)}
-            if deltas
-            else None
-        ),
-        "absolute_offset_ms": (
-            {
-                "median": float(np.median(np.abs(deltas))),
-                "p95": float(np.percentile(np.abs(deltas), 95)),
-                "max": max(map(abs, deltas)),
-            }
-            if deltas
-            else None
-        ),
-        "depth_edge_threshold_raw": edge_threshold,
-        "interpretation": DEPTH_ANALYSIS_INTERPRETATION,
+        "signed_offset_ms": signed,
+        "absolute_offset_ms": absolute,
     }
-    if plots:
-        report["sampled_edge_checks"] = _plots(
-            capture, output, maps, pairs, edge_threshold
-        )
+
+
+def _offset_statistics(
+    deltas: list[float],
+) -> tuple[dict[str, float] | None, dict[str, float] | None]:
+    """Signed (min, median, max) and absolute (median, p95, max) camera minus
+    depth offsets in ms; None, None without pairs."""
+    import numpy as np
+
+    if not deltas:
+        return None, None
+    signed = {
+        "min": min(deltas),
+        "median": float(np.median(deltas)),
+        "max": max(deltas),
+    }
+    absolute = {
+        "median": float(np.median(np.abs(deltas))),
+        "p95": float(np.percentile(np.abs(deltas), 95)),
+        "max": max(map(abs, deltas)),
+    }
+    return signed, absolute
+
+
+def _write_outputs(
+    output: Path, report: dict[str, Any], pairs: list[dict[str, Any]]
+) -> None:
+    """`summary.json` and one `pairs.jsonl` line per RGB-depth pair."""
     output.mkdir(parents=True, exist_ok=True)
     (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     with (output / "pairs.jsonl").open("w") as file:
@@ -184,7 +237,6 @@ def analyze(
                 )
                 + "\n"
             )
-    return report
 
 
 def _plots(
@@ -196,15 +248,23 @@ def _plots(
 ) -> list[dict[str, Any]]:
     """Save per-pixel depth maps and edge overlays; return the sampled edge
     checks (empty without RGB-depth pairs)."""
-    import numpy as np
-
     try:
-        from matplotlib.figure import Figure
-        from matplotlib.backends.backend_agg import FigureCanvasAgg
-        from PIL import Image, ImageFilter
+        from matplotlib.figure import Figure  # noqa: F401
+        from PIL import Image  # noqa: F401
     except ImportError as exc:
         raise ValueError('Plots require pip install -e ".[plot]"') from exc
     output.mkdir(parents=True, exist_ok=True)
+    _plot_frequency_maps(output, maps)
+    if not pairs:
+        return []
+    return _plot_edge_checks(capture, output, pairs, threshold)
+
+
+def _plot_frequency_maps(output: Path, maps: dict[tuple[Any, ...], list[Any]]) -> None:
+    """One figure per stream layout: how often each pixel is 0 or 65535."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     for number, (key, (zeros, maximum, count)) in enumerate(maps.items()):
         fig = Figure(figsize=(10, 4))
         FigureCanvasAgg(fig)
@@ -220,8 +280,16 @@ def _plots(
         fig.suptitle(f"{key[1]}: {count} frames; raw pixel locations")
         fig.tight_layout()
         fig.savefig(output / f"depth_value_frequency_{number}.png", dpi=140)
-    if not pairs:
-        return []
+
+
+def _plot_edge_checks(
+    capture: Path, output: Path, pairs: list[dict[str, Any]], threshold: float
+) -> list[dict[str, Any]]:
+    """Four evenly spaced pairs: RGB, depth and depth edges over RGB, saved as
+    `rgb_depth_edges.png`; returns each checked pair's edge overlap."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     selected = sorted({round(i * (len(pairs) - 1) / 3) for i in range(4)})
     fig = Figure(figsize=(13, 4 * len(selected)))
     FigureCanvasAgg(fig)
@@ -229,67 +297,96 @@ def _plots(
     metrics = []
     for row, index in enumerate(selected):
         pair = pairs[index]
-        d, c = pair["depth"], pair["camera"]
-        if d.get("file_check") != "ok" or c.get("file_check") != "ok":
+        if pair["depth"].get("file_check") != "ok":
             continue
-        values = np.asarray(depth_values(capture, d), dtype=float).reshape(
-            d["height"], d["width"]
-        )
-        valid = np.isfinite(values) & (values > 0)
-        if d["encoding"].lower() == "16uc1":
-            valid &= values != 65535
-        # Compare adjacent valid pixels in raw depth units; candidate invalid values
-        # are excluded so sentinel boundaries do not become apparent scene edges.
-        edge = np.zeros(values.shape, dtype=bool)
-        edge[:, :-1] |= (
-            valid[:, :-1]
-            & valid[:, 1:]
-            & (np.abs(values[:, :-1] - values[:, 1:]) > threshold)
-        )
-        edge[:-1, :] |= (
-            valid[:-1, :]
-            & valid[1:, :]
-            & (np.abs(values[:-1, :] - values[1:, :]) > threshold)
-        )
-        with Image.open(image_path(capture, c["image_path"])) as image:
-            resized = image.convert("RGB").resize((d["width"], d["height"]))
-            rgb = np.asarray(resized)
-            gray = np.asarray(resized.convert("L"), dtype=float)
-        rgb_edge = np.zeros(values.shape, dtype=bool)
-        rgb_edge[:, :-1] |= np.abs(gray[:, :-1] - gray[:, 1:]) > 20
-        rgb_edge[:-1, :] |= np.abs(gray[:-1, :] - gray[1:, :]) > 20
-        dilated = (
-            np.asarray(
-                Image.fromarray(rgb_edge.astype("uint8") * 255).filter(
-                    ImageFilter.MaxFilter(5)
-                )
-            )
-            > 0
-        )
-        overlap = float(np.mean(dilated[edge])) if edge.any() else None
-        metrics.append(
-            {
-                "depth_path": d["image_path"],
-                "depth_edge_pixels": int(edge.sum()),
-                "fraction_near_rgb_edge_within_2_depth_pixels": overlap,
-                "rgb_gray_gradient_threshold": 20,
-            }
-        )
-        overlay = rgb.copy()
-        overlay[edge] = [255, 0, 255]
-        axes[row, 0].imshow(rgb)
-        axes[row, 0].set_title("RGB resized to depth; no registration")
-        axes[row, 1].imshow(np.ma.masked_where(~valid, values), cmap="viridis")
-        axes[row, 1].set_title("Positive raw depth (candidate sentinels masked)")
-        axes[row, 2].imshow(overlay)
-        axes[row, 2].set_title(
-            f"Depth edges (magenta); Δt={pair['camera_minus_depth_ms']:.1f} ms"
-        )
-        for axis in axes[row]:
-            axis.axis("off")
+        if pair["camera"].get("file_check") != "ok":
+            continue
+        metrics.append(_edge_check(capture, pair, threshold, axes[row]))
     fig.suptitle(
         "Uncalibrated edge diagnostic — coincidence is not pixel accuracy or a fitted transform"
     )
     fig.tight_layout()
     fig.savefig(output / "rgb_depth_edges.png", dpi=140)
     return metrics
+
+
+def _edge_check(
+    capture: Path, pair: dict[str, Any], threshold: float, row: Any
+) -> dict[str, Any]:
+    """Compare one pair's depth edges with RGB edges; draw it on `row`."""
+    import numpy as np
+    from PIL import Image
+
+    d, c = pair["depth"], pair["camera"]
+    values = np.asarray(depth_values(capture, d), dtype=float).reshape(
+        d["height"], d["width"]
+    )
+    valid = np.isfinite(values) & (values > 0)
+    if d["encoding"].lower() == "16uc1":
+        valid &= values != 65535
+    edge = _depth_edges(values, valid, threshold)
+    with Image.open(image_path(capture, c["image_path"])) as image:
+        resized = image.convert("RGB").resize((d["width"], d["height"]))
+        rgb = np.asarray(resized)
+        gray = np.asarray(resized.convert("L"), dtype=float)
+    near_rgb_edge = _dilated_rgb_edges(gray)
+    overlap = float(np.mean(near_rgb_edge[edge])) if edge.any() else None
+    _draw_edge_row(row, rgb, values, valid, edge, pair["camera_minus_depth_ms"])
+    return {
+        "depth_path": d["image_path"],
+        "depth_edge_pixels": int(edge.sum()),
+        "fraction_near_rgb_edge_within_2_depth_pixels": overlap,
+        "rgb_gray_gradient_threshold": RGB_EDGE_THRESHOLD,
+    }
+
+
+def _depth_edges(values: Any, valid: Any, threshold: float) -> Any:
+    """Pixels whose raw depth jumps by more than `threshold` to a neighbour.
+
+    Only adjacent valid pixels are compared, so candidate invalid values
+    (0, 65535) do not become apparent scene edges.
+    """
+    import numpy as np
+
+    edge = np.zeros(values.shape, dtype=bool)
+    edge[:, :-1] |= (
+        valid[:, :-1]
+        & valid[:, 1:]
+        & (np.abs(values[:, :-1] - values[:, 1:]) > threshold)
+    )
+    edge[:-1, :] |= (
+        valid[:-1, :]
+        & valid[1:, :]
+        & (np.abs(values[:-1, :] - values[1:, :]) > threshold)
+    )
+    return edge
+
+
+def _dilated_rgb_edges(gray: Any) -> Any:
+    """Gray-level edges (step over RGB_EDGE_THRESHOLD), grown by 2 pixels."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    edge = np.zeros(gray.shape, dtype=bool)
+    edge[:, :-1] |= np.abs(gray[:, :-1] - gray[:, 1:]) > RGB_EDGE_THRESHOLD
+    edge[:-1, :] |= np.abs(gray[:-1, :] - gray[1:, :]) > RGB_EDGE_THRESHOLD
+    grown = Image.fromarray(edge.astype("uint8") * 255).filter(ImageFilter.MaxFilter(5))
+    return np.asarray(grown) > 0
+
+
+def _draw_edge_row(
+    row: Any, rgb: Any, values: Any, valid: Any, edge: Any, offset_ms: float
+) -> None:
+    """RGB, masked depth, and depth edges in magenta over RGB."""
+    import numpy as np
+
+    overlay = rgb.copy()
+    overlay[edge] = [255, 0, 255]
+    row[0].imshow(rgb)
+    row[0].set_title("RGB resized to depth; no registration")
+    row[1].imshow(np.ma.masked_where(~valid, values), cmap="viridis")
+    row[1].set_title("Positive raw depth (candidate sentinels masked)")
+    row[2].imshow(overlay)
+    row[2].set_title(f"Depth edges (magenta); Δt={offset_ms:.1f} ms")
+    for axis in row:
+        axis.axis("off")

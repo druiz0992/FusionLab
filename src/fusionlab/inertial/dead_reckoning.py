@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from math import isfinite, sqrt
 from pathlib import Path
 from statistics import mean
-from typing import Iterable
+from typing import Any, Iterable
 
 from sensor_stream import ImuSample
 from sensor_stream.models import Vector3
@@ -249,6 +249,31 @@ def summarize(result: DeadReckoningResult) -> dict:
     endpoints = {}
     for e in result.estimates:
         endpoints[e.segment] = e
+    stationary, transitions = _stops(result)
+    return {
+        "samples": len(result.estimates),
+        "bias_body_m_s2": result.bias_body_m_s2,
+        "bias_samples": result.bias_samples,
+        "bias_interval_s": result.bias_interval_s,
+        "assumed_acceleration_unit": result.acceleration_unit,
+        "stationary_intervals": stationary,
+        "between_stops": transitions,
+        "segments": [_segment_summary(result, e) for e in endpoints.values()],
+        "assumptions": "Gravity-compensated body acceleration; body-to-reference phone quaternion; zero initial velocity per segment. Explicit stationary intervals hard-reset velocity and hold position; no retrospective smoothing or distance fitting. No position ground truth.",
+    }
+
+
+def _norm(vector: Iterable[float]) -> float:
+    """Euclidean length."""
+    return sqrt(sum(v * v for v in vector))
+
+
+def _stops(
+    result: DeadReckoningResult,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Per stationary interval: samples, speed just before it (before the
+    zero-velocity update) and mean acceleration; and the displacement between
+    consecutive stops in the same segment."""
     stationary = []
     transitions = []
     last_stop = None
@@ -264,9 +289,7 @@ def summarize(result: DeadReckoningResult) -> dict:
             {
                 "interval_s": (start, end),
                 "samples": len(rows),
-                "entry_speed_before_update_m_s": sqrt(
-                    sum(v * v for v in rows[0].pre_update_velocity_m_s)
-                ),
+                "entry_speed_before_update_m_s": _norm(rows[0].pre_update_velocity_m_s),
                 "mean_reference_acceleration_m_s2": tuple(
                     mean(e.acceleration_reference_m_s2[i] for e in rows)
                     for i in range(3)
@@ -281,45 +304,33 @@ def summarize(result: DeadReckoningResult) -> dict:
                 {
                     "between_intervals_s": (previous_interval, (start, end)),
                     "displacement_vector_m": delta,
-                    "displacement_m": sqrt(sum(v * v for v in delta)),
+                    "displacement_m": _norm(delta),
                 }
             )
         last_stop = rows[-1]
         previous_interval = (start, end)
+    return stationary, transitions
+
+
+def _segment_summary(
+    result: DeadReckoningResult, final: PositionEstimate
+) -> dict[str, Any]:
+    """A segment's final velocity and position, and its horizontal path length."""
+    path = sum(
+        sqrt(sum((b - a) ** 2 for a, b in zip(p.position_m[:2], q.position_m[:2])))
+        for p, q in zip(result.estimates, result.estimates[1:])
+        if p.segment == q.segment == final.segment
+    )
     return {
-        "samples": len(result.estimates),
-        "bias_body_m_s2": result.bias_body_m_s2,
-        "bias_samples": result.bias_samples,
-        "bias_interval_s": result.bias_interval_s,
-        "assumed_acceleration_unit": result.acceleration_unit,
-        "stationary_intervals": stationary,
-        "between_stops": transitions,
-        "segments": [
-            {
-                "segment": e.segment,
-                "session_id": e.session_id,
-                "stream_id": e.stream_id,
-                "final_velocity_m_s": e.velocity_m_s,
-                "final_speed_m_s": sqrt(sum(v * v for v in e.velocity_m_s)),
-                "final_position_m": e.position_m,
-                "displacement_m": sqrt(sum(v * v for v in e.position_m)),
-                "horizontal_endpoint_displacement_m": sqrt(
-                    sum(v * v for v in e.position_m[:2])
-                ),
-                "horizontal_path_length_m": sum(
-                    sqrt(
-                        sum(
-                            (b - a) ** 2
-                            for a, b in zip(p.position_m[:2], q.position_m[:2])
-                        )
-                    )
-                    for p, q in zip(result.estimates, result.estimates[1:])
-                    if p.segment == q.segment == e.segment
-                ),
-            }
-            for e in endpoints.values()
-        ],
-        "assumptions": "Gravity-compensated body acceleration; body-to-reference phone quaternion; zero initial velocity per segment. Explicit stationary intervals hard-reset velocity and hold position; no retrospective smoothing or distance fitting. No position ground truth.",
+        "segment": final.segment,
+        "session_id": final.session_id,
+        "stream_id": final.stream_id,
+        "final_velocity_m_s": final.velocity_m_s,
+        "final_speed_m_s": _norm(final.velocity_m_s),
+        "final_position_m": final.position_m,
+        "displacement_m": _norm(final.position_m),
+        "horizontal_endpoint_displacement_m": _norm(final.position_m[:2]),
+        "horizontal_path_length_m": path,
     }
 
 
@@ -344,27 +355,51 @@ def plot(
     ):
         for seg in sorted({e.segment for e in data.estimates}):
             rows = [e for e in data.estimates if e.segment == seg]
-            t = [(e.received_monotonic_ns - origin) / 1e9 for e in rows]
-            for axis, key in zip(
-                axes[:3], ("acceleration_reference_m_s2", "velocity_m_s", "position_m")
-            ):
-                for i, (name, color) in enumerate(
-                    zip("xyz", ("tab:blue", "tab:orange", "tab:green"))
-                ):
-                    axis.plot(
-                        t,
-                        [getattr(e, key)[i] for e in rows],
-                        style,
-                        color=color,
-                        label=f"{prefix} {name}" if seg == 1 else None,
-                        linewidth=0.9,
-                    )
-            axes[3].plot(
-                [e.position_m[0] for e in rows],
-                [e.position_m[1] for e in rows],
+            _plot_segment(axes, rows, origin, style, prefix, seg)
+    _label_axes(axes)
+    figure.suptitle(
+        "Exploratory dead reckoning — selected constraints vs unconstrained baseline"
+    )
+    figure.tight_layout()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output, dpi=150)
+
+
+def _plot_segment(
+    axes: Any,
+    rows: list[PositionEstimate],
+    origin: int,
+    style: str,
+    prefix: str,
+    seg: int,
+) -> None:
+    """One segment: acceleration, velocity and position against time, and
+    its XY path."""
+    t = [(e.received_monotonic_ns - origin) / 1e9 for e in rows]
+    for axis, key in zip(
+        axes[:3], ("acceleration_reference_m_s2", "velocity_m_s", "position_m")
+    ):
+        for i, (name, color) in enumerate(
+            zip("xyz", ("tab:blue", "tab:orange", "tab:green"))
+        ):
+            axis.plot(
+                t,
+                [getattr(e, key)[i] for e in rows],
                 style,
-                label=f"{prefix}, segment {seg}",
+                color=color,
+                label=f"{prefix} {name}" if seg == 1 else None,
+                linewidth=0.9,
             )
+    axes[3].plot(
+        [e.position_m[0] for e in rows],
+        [e.position_m[1] for e in rows],
+        style,
+        label=f"{prefix}, segment {seg}",
+    )
+
+
+def _label_axes(axes: Any) -> None:
+    """Axis labels, equal aspect for the path, grids and legends."""
     for axis, label in zip(
         axes[:3], ("Reference acceleration (m/s²)", "Velocity (m/s)", "Position (m)")
     ):
@@ -376,9 +411,3 @@ def plot(
     for axis in axes:
         axis.grid(alpha=0.3)
         axis.legend(fontsize="small", ncol=3)
-    figure.suptitle(
-        "Exploratory dead reckoning — selected constraints vs unconstrained baseline"
-    )
-    figure.tight_layout()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    figure.savefig(output, dpi=150)

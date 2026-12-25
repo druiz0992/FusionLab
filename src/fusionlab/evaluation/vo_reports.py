@@ -22,53 +22,37 @@ GEOMETRY_AUDIT_INTERPRETATION = (
 )
 
 
+# Fields kept for each tracked frame before a failure.
+PRECEDING_FRAME_KEYS = (
+    "frame_index",
+    "landmarks",
+    "visible_landmarks",
+    "landmarks_added",
+    "pnp_inliers",
+    "pnp_median_inlier_error_px",
+)
+
+
+def _read_rows(output: Path) -> list[dict[str, Any]]:
+    """Every saved row of the run's `poses.jsonl`."""
+    with (output / "poses.jsonl").open() as file:
+        return [json.loads(line) for line in file]
+
+
 def write_failure_report(output: Path) -> dict[str, Any]:
-    """Summarize observed failure conditions without asserting visual causes."""
+    """Summarize observed failure conditions without asserting visual causes.
+
+    Writes `failures.json` and `failures.md` next to `poses.jsonl`.
+    """
     from collections import Counter
 
-    with (output / "poses.jsonl").open() as file:
-        rows = [json.loads(line) for line in file]
+    rows = _read_rows(output)
     origin = rows[0]["received_monotonic_ns"]
-    failures = []
-    for index, row in enumerate(rows):
-        if row["status"] != "tracking_lost":
-            continue
-        history = [
-            previous
-            for previous in rows[max(0, index - 5) : index]
-            if previous["segment"] == row["segment"]
-            and previous["status"] == "tracking"
-        ]
-        failures.append(
-            {
-                "frame_index": row["frame_index"],
-                "receive_elapsed_s": (row["received_monotonic_ns"] - origin) / 1e9,
-                "segment": row["segment"],
-                "category": row["failure_category"],
-                "landmarks_before": row["landmarks_before"],
-                "visible_landmarks": row["visible_landmarks"],
-                "landmarks_no_longer_visible": row["landmarks_no_longer_visible"],
-                "pnp_inliers": row.get("pnp_inliers", 0),
-                "pnp_inlier_ratio": row.get("pnp_inlier_ratio", 0),
-                "pnp_median_candidate_error_px": row.get(
-                    "pnp_median_candidate_error_px"
-                ),
-                "preceding_frames": [
-                    {
-                        key: previous.get(key)
-                        for key in (
-                            "frame_index",
-                            "landmarks",
-                            "visible_landmarks",
-                            "landmarks_added",
-                            "pnp_inliers",
-                            "pnp_median_inlier_error_px",
-                        )
-                    }
-                    for previous in history
-                ],
-            }
-        )
+    failures = [
+        _failure(rows, index, origin)
+        for index, row in enumerate(rows)
+        if row["status"] == "tracking_lost"
+    ]
     report: dict[str, Any] = {
         "failure_count": len(failures),
         "failure_categories": dict(Counter(f["category"] for f in failures)),
@@ -78,6 +62,39 @@ def write_failure_report(output: Path) -> dict[str, Any]:
     (output / "failures.json").write_text(
         json.dumps(report, indent=2, allow_nan=False) + "\n"
     )
+    (output / "failures.md").write_text(_failure_markdown(report))
+    return report
+
+
+def _failure(rows: list[dict[str, Any]], index: int, origin: int) -> dict[str, Any]:
+    """One loss: its gates and map counts, and up to five tracked frames of
+    the same segment just before it."""
+    row = rows[index]
+    history = [
+        previous
+        for previous in rows[max(0, index - 5) : index]
+        if previous["segment"] == row["segment"] and previous["status"] == "tracking"
+    ]
+    return {
+        "frame_index": row["frame_index"],
+        "receive_elapsed_s": (row["received_monotonic_ns"] - origin) / 1e9,
+        "segment": row["segment"],
+        "category": row["failure_category"],
+        "landmarks_before": row["landmarks_before"],
+        "visible_landmarks": row["visible_landmarks"],
+        "landmarks_no_longer_visible": row["landmarks_no_longer_visible"],
+        "pnp_inliers": row.get("pnp_inliers", 0),
+        "pnp_inlier_ratio": row.get("pnp_inlier_ratio", 0),
+        "pnp_median_candidate_error_px": row.get("pnp_median_candidate_error_px"),
+        "preceding_frames": [
+            {key: previous.get(key) for key in PRECEDING_FRAME_KEYS}
+            for previous in history
+        ],
+    }
+
+
+def _failure_markdown(report: dict[str, Any]) -> str:
+    """`failures.md`: the caveat and one table row per failure."""
     text = [
         "# VO tracking failure report",
         "",
@@ -86,7 +103,7 @@ def write_failure_report(output: Path) -> dict[str, Any]:
         "| Frame | Receive time (s) | Segment | Failed condition | Visible / stored landmarks | PnP inliers |",
         "| --- | ---: | ---: | --- | ---: | ---: |",
     ]
-    for failure in failures:
+    for failure in report["failures"]:
         text.append(
             f"| {failure['frame_index']} | {failure['receive_elapsed_s']:.2f} | {failure['segment']} | {failure['category']} | {failure['visible_landmarks']} / {failure['landmarks_before']} | {failure['pnp_inliers']} |"
         )
@@ -97,16 +114,17 @@ def write_failure_report(output: Path) -> dict[str, Any]:
             "Video uses these receive times; frame indices refer to rows in the tracking file.",
         ]
     )
-    (output / "failures.md").write_text("\n".join(text) + "\n")
-    return report
+    return "\n".join(text) + "\n"
 
 
 def write_geometry_report(output: Path) -> dict[str, Any]:
-    """Summarize triangulation sensitivity and counterfactual pose refinement."""
+    """Summarize triangulation sensitivity and counterfactual pose refinement.
+
+    Writes `geometry_audit.json` and `geometry_audit.md` next to `poses.jsonl`.
+    """
     from statistics import median
 
-    with (output / "poses.jsonl").open() as file:
-        rows = [json.loads(line) for line in file]
+    rows = _read_rows(output)
     angles = [
         angle
         for row in rows
@@ -145,10 +163,19 @@ def write_geometry_report(output: Path) -> dict[str, Any]:
     (output / "geometry_audit.json").write_text(
         json.dumps(report, indent=2, allow_nan=False) + "\n"
     )
+    (output / "geometry_audit.md").write_text(_geometry_markdown(report, angles))
+    return report
+
+
+def _geometry_markdown(report: dict[str, Any], angles: list[float]) -> str:
+    """`geometry_audit.md`: recoveries, landmark angles and the caveat."""
+    from statistics import median
+
     text = [
         "# Landmark and pose-refinement audit",
         "",
-        f"Rejected frames passing the same gates after diagnostic refinement: **{len(salvage)} / {len(rejected)}**.",
+        "Rejected frames passing the same gates after diagnostic refinement: "
+        f"**{report['counterfactual_same_gate_recoveries']} / {report['failure_count']}**.",
         f"Admitted landmark observations: **{len(angles)}**.",
     ]
     if angles:
@@ -158,11 +185,5 @@ def write_geometry_report(output: Path) -> dict[str, Any]:
                 f"Fraction below 2°: **{100*sum(a<2 for a in angles)/len(angles):.1f}%**.",
             ]
         )
-    text.extend(
-        [
-            "",
-            report["interpretation"],
-        ]
-    )
-    (output / "geometry_audit.md").write_text("\n".join(text) + "\n")
-    return report
+    text.extend(["", report["interpretation"]])
+    return "\n".join(text) + "\n"

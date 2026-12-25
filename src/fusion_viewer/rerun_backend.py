@@ -68,76 +68,66 @@ class RerunSink:
         if not output and not spawn:
             raise ValueError("Select an output recording or viewer window")
 
+    def _contents(self, group: str) -> list[str]:
+        """Entity queries for `group` in every run.
+
+        Rerun queries select a literal subtree with a trailing /**, so run IDs
+        are expanded explicitly rather than with a wildcard mid-path.
+        """
+        return [f"/runs/{run}/{group}/**" for run in self.runs]
+
     def _layout(self) -> Any:
         """Build explicit entity queries and isolate unrelated spatial frames."""
-        rb = self.rb
-
-        # Rerun queries select a literal subtree with a trailing /**.
-        # Expand run IDs explicitly rather than using a wildcard mid-path.
-        def contents(group: str) -> list[str]:
-            """Entity queries for `group` in every run."""
-            return [f"/runs/{run}/{group}/**" for run in self.runs]
-
-        localization = [
-            rb.Spatial2DView(
-                name=f"Localization: {run}/{frame} ({self.frame_units.get((run, frame), 'm')})",
-                origin=f"/runs/{run}/localization/{frame}",
-                contents="$origin/**",
-            )
-            for run, frame in sorted(self.localization_frames)
-        ]
         if self.layout_profile == "odometry":
-            # One display panel whose contents reset to the active segment.
-            return rb.Blueprint(
-                rb.Vertical(
-                    rb.Horizontal(
-                        rb.Spatial2DView(
-                            name="Camera / tracking status", contents=contents("rgb")
-                        ),
-                        rb.Spatial2DView(
-                            name="Active segment XZ — arbitrary units",
-                            contents=contents("localization"),
-                        ),
-                    ),
-                    rb.TimeSeriesView(
-                        name="Tracking: 0 initializing, 1 tracking, 2 lost",
-                        contents=contents("signals"),
-                    ),
-                ),
-                rb.TimePanel(timeline="playback"),
-                auto_layout=False,
-                auto_views=False,
-            )
-        orientations = [
-            rb.Spatial3DView(
-                name=f"{run}: {entity}", contents=f"/runs/{run}/{entity}/**"
-            )
-            for run, entity in sorted(self.orientation_entities)
-        ]
-        if not orientations:
-            orientations = [
-                rb.Spatial3DView(
-                    name="Phone orientation (no translation)",
-                    contents=contents("orientation"),
-                )
-            ]
+            return self._odometry_layout()
+        return self._default_layout()
+
+    def _odometry_layout(self) -> Any:
+        """One camera view, one active-segment path view whose contents reset
+        to the active segment, and the tracking status over time."""
+        rb = self.rb
         return rb.Blueprint(
             rb.Vertical(
-                *localization,
                 rb.Horizontal(
-                    rb.Spatial2DView(name="RGB", contents=contents("rgb")),
+                    rb.Spatial2DView(
+                        name="Camera / tracking status", contents=self._contents("rgb")
+                    ),
+                    rb.Spatial2DView(
+                        name="Active segment XZ — arbitrary units",
+                        contents=self._contents("localization"),
+                    ),
+                ),
+                rb.TimeSeriesView(
+                    name="Tracking: 0 initializing, 1 tracking, 2 lost",
+                    contents=self._contents("signals"),
+                ),
+            ),
+            rb.TimePanel(timeline="playback"),
+            auto_layout=False,
+            auto_views=False,
+        )
+
+    def _default_layout(self) -> Any:
+        """One 2-D view per localization frame, then camera, depth and
+        orientation views, then signal and timing plots."""
+        rb = self.rb
+        return rb.Blueprint(
+            rb.Vertical(
+                *self._localization_views(),
+                rb.Horizontal(
+                    rb.Spatial2DView(name="RGB", contents=self._contents("rgb")),
                     rb.Spatial2DView(
                         name="Depth (raw unless scale supplied)",
-                        contents=contents("depth"),
+                        contents=self._contents("depth"),
                     ),
-                    *orientations,
+                    *self._orientation_views(),
                 ),
                 rb.Horizontal(
                     rb.TimeSeriesView(
-                        name="Acceleration / gyro", contents=contents("signals")
+                        name="Acceleration / gyro", contents=self._contents("signals")
                     ),
                     rb.TimeSeriesView(
-                        name="Timing / GPS", contents=contents("diagnostics")
+                        name="Timing / GPS", contents=self._contents("diagnostics")
                     ),
                 ),
             ),
@@ -145,6 +135,32 @@ class RerunSink:
             auto_layout=False,
             auto_views=False,
         )
+
+    def _localization_views(self) -> list[Any]:
+        """One 2-D view per (run, spatial frame), labelled with its units."""
+        return [
+            self.rb.Spatial2DView(
+                name=f"Localization: {run}/{frame} ({self.frame_units.get((run, frame), 'm')})",
+                origin=f"/runs/{run}/localization/{frame}",
+                contents="$origin/**",
+            )
+            for run, frame in sorted(self.localization_frames)
+        ]
+
+    def _orientation_views(self) -> list[Any]:
+        """One 3-D view per orientation entity, or one shared view if none."""
+        views = [
+            self.rb.Spatial3DView(
+                name=f"{run}: {entity}", contents=f"/runs/{run}/{entity}/**"
+            )
+            for run, entity in sorted(self.orientation_entities)
+        ]
+        return views or [
+            self.rb.Spatial3DView(
+                name="Phone orientation (no translation)",
+                contents=self._contents("orientation"),
+            )
+        ]
 
     def register_run(self, run: RunSpec) -> None:
         """Add the run to the layout and log its label as metadata."""

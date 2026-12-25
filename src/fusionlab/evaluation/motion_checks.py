@@ -177,25 +177,16 @@ def gyro_interval(
     Offset is added to camera times to index IMU time. `visual_rotation` is the
     camera rotation from start to end (R_end_start). Without extrinsics, only
     rotation magnitudes can be compared. Exact clock alignment is NOT established.
-    Gyro rates are assumed to be rad/s in the IMU body frame.
+    Gyro rates are assumed to be rad/s in the IMU body frame. When the IMU data
+    cannot cover the interval, only a `status` saying why is returned.
     """
     import numpy as np
 
     start_ns += offset_ns
     end_ns += offset_ns
-    if end_ns <= start_ns:
-        return {"status": "invalid_interval"}
-    times = [sample["source_time_ns"] for sample in samples]
-    if any(b <= a for a, b in zip(times, times[1:])):
-        return {"status": "imu_clock_not_monotonic"}
-    left = bisect.bisect_right(times, start_ns) - 1
-    right = bisect.bisect_left(times, end_ns)
-    if left < 0 or right >= len(times):
-        return {"status": "no_bracketing_imu"}
-    rows = samples[left : right + 1]
-    intervals = np.diff([sample["source_time_ns"] for sample in rows]) / 1e9
-    if len(rows) < 2 or (intervals <= 0).any() or (intervals > MAX_IMU_GAP_S).any():
-        return {"status": "imu_gap_or_regression"}
+    rows = _bracketing_samples(samples, start_ns, end_ns)
+    if isinstance(rows, str):
+        return {"status": rows}
     relative_times = np.array(
         [row["source_time_ns"] - start_ns for row in rows], dtype=float
     )
@@ -211,19 +202,56 @@ def gyro_interval(
         "comparison": "angle magnitude only; camera–IMU extrinsics unavailable",
     }
     if visual_rotation is not None:
-        report["visual_angle_deg"] = rotation_angle(visual_rotation)
-        report["angle_magnitude_difference_deg"] = abs(
-            report["visual_angle_deg"] - report["gyro_angle_deg"]
+        _compare_with_visual(
+            report, body_start_from_end, visual_rotation, camera_from_imu
         )
-        if camera_from_imu is not None:
-            expected = camera_from_imu @ body_start_from_end.T @ camera_from_imu.T
-            report["axis_aware_rotation_error_deg"] = rotation_angle(
-                visual_rotation @ expected.T
-            )
-            report["comparison"] = (
-                "Full relative rotation using explicitly supplied camera-from-IMU rotation"
-            )
     return report
+
+
+def _bracketing_samples(
+    samples: list[dict[str, Any]], start_ns: int, end_ns: int
+) -> list[dict[str, Any]] | str:
+    """The IMU samples from the last one at or before `start_ns` to the first
+    at or after `end_ns`, or a status naming why there are none usable."""
+    import numpy as np
+
+    if end_ns <= start_ns:
+        return "invalid_interval"
+    times = [sample["source_time_ns"] for sample in samples]
+    if any(b <= a for a, b in zip(times, times[1:])):
+        return "imu_clock_not_monotonic"
+    left = bisect.bisect_right(times, start_ns) - 1
+    right = bisect.bisect_left(times, end_ns)
+    if left < 0 or right >= len(times):
+        return "no_bracketing_imu"
+    rows = samples[left : right + 1]
+    intervals = np.diff([sample["source_time_ns"] for sample in rows]) / 1e9
+    if len(rows) < 2 or (intervals <= 0).any() or (intervals > MAX_IMU_GAP_S).any():
+        return "imu_gap_or_regression"
+    return rows
+
+
+def _compare_with_visual(
+    report: dict[str, Any],
+    body_start_from_end: Array,
+    visual_rotation: Array,
+    camera_from_imu: Array | None,
+) -> None:
+    """Add the visual angle and its difference to the gyro angle; with a
+    camera-from-IMU rotation, also the full (axis-aware) rotation error."""
+    report["visual_angle_deg"] = rotation_angle(visual_rotation)
+    report["angle_magnitude_difference_deg"] = abs(
+        report["visual_angle_deg"] - report["gyro_angle_deg"]
+    )
+    if camera_from_imu is None:
+        return
+    expected = camera_from_imu @ body_start_from_end.T @ camera_from_imu.T
+    report["axis_aware_rotation_error_deg"] = rotation_angle(
+        visual_rotation @ expected.T
+    )
+    report["comparison"] = (
+        "Full relative rotation using explicitly supplied camera-from-IMU rotation"
+    )
 
 
 def _integrate_gyro(relative_times: Array, rates: Array, duration_ns: int) -> Array:

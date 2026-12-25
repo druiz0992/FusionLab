@@ -3,6 +3,7 @@ depth records; malformed or inconsistent messages raise ValueError."""
 
 from dataclasses import dataclass
 from math import isfinite
+from typing import Any
 
 from google.protobuf.message import DecodeError
 
@@ -55,77 +56,94 @@ class DepthRecord:
 def decode_message(
     payload: bytes,
 ) -> ImuRecord | GpsRecord | CameraRecord | DepthRecord | None:
-    """Decode IMU/GPS; return None for unsupported types, ValueError if invalid."""
+    """Decode one message; None for unsupported types, ValueError if invalid.
+
+    The envelope selects one sensor payload. The records hold wire data;
+    session identity and laptop receive timestamps are added by the source.
+    """
     message = Envelope()
     try:
         message.ParseFromString(payload)
     except DecodeError as exc:
         raise ValueError("Malformed Protobuf") from exc
-    # The envelope selects one sensor payload. These records contain wire data;
-    # session identity and laptop receive timestamps are added by the source.
-    if message.WhichOneof("payload") == "depth":
-        depth = message.depth
-        if not depth.width or not depth.height or not depth.depth_data:
-            raise ValueError("Depth requires positive dimensions and payload")
-        bytes_per_pixel = {"16uc1": 2, "32fc1": 4}.get(depth.encoding.lower())
-        if (
-            bytes_per_pixel
-            and len(depth.depth_data) != depth.width * depth.height * bytes_per_pixel
-        ):
-            raise ValueError("Depth payload length does not match dimensions/encoding")
-        return DepthRecord(
-            depth.timestamp,
-            depth.frame_id,
-            depth.width,
-            depth.height,
-            depth.encoding,
-            bytes(depth.depth_data),
-        )
-    if message.WhichOneof("payload") == "camera":
-        camera = message.camera
-        if not camera.width or not camera.height or not camera.image_data:
-            raise ValueError("Camera requires positive dimensions and image payload")
-        return CameraRecord(
-            camera.timestamp,
-            camera.frame_id,
-            camera.width,
-            camera.height,
-            camera.encoding,
-            bytes(camera.image_data),
-        )
-    if message.WhichOneof("payload") == "gps":
-        gps = message.gps
-        status = gps.status.status if gps.HasField("status") else None
+    kind = message.WhichOneof("payload")
+    if kind == "depth":
+        return _depth(message.depth)
+    if kind == "camera":
+        return _camera(message.camera)
+    if kind == "gps":
+        return _gps(message.gps)
+    if kind == "imu":
+        return _imu(message.imu)
+    return None
 
-        # Retain unavailable GPS values as None so recordings can use strict JSON
-        # without inventing a numeric fix for NaN or infinity.
-        def finite(value: float) -> float | None:
-            """The value, or None when it is NaN or infinite."""
-            return value if isfinite(value) else None
 
-        lat, lon, alt = (finite(v) for v in (gps.latitude, gps.longitude, gps.altitude))
-        if status is not None and status >= 0:
-            if (
-                lat is None
-                or lon is None
-                or not -90 <= lat <= 90
-                or not -180 <= lon <= 180
-            ):
-                raise ValueError("Invalid coordinates in GPS fix")
-        return GpsRecord(
-            gps.timestamp,
-            gps.frame_id,
-            lat,
-            lon,
-            alt,
-            status,
-            gps.status.service if gps.HasField("status") else None,
-            tuple(finite(v) for v in gps.position_covariance),
-            gps.position_covariance_type,
-        )
-    if message.WhichOneof("payload") != "imu":
-        return None
-    imu = message.imu
+def _depth(depth: Any) -> DepthRecord:
+    """A depth frame; its byte count must match a known encoding's size."""
+    if not depth.width or not depth.height or not depth.depth_data:
+        raise ValueError("Depth requires positive dimensions and payload")
+    bytes_per_pixel = {"16uc1": 2, "32fc1": 4}.get(depth.encoding.lower())
+    if (
+        bytes_per_pixel
+        and len(depth.depth_data) != depth.width * depth.height * bytes_per_pixel
+    ):
+        raise ValueError("Depth payload length does not match dimensions/encoding")
+    return DepthRecord(
+        depth.timestamp,
+        depth.frame_id,
+        depth.width,
+        depth.height,
+        depth.encoding,
+        bytes(depth.depth_data),
+    )
+
+
+def _camera(camera: Any) -> CameraRecord:
+    """A camera frame with positive dimensions and image bytes."""
+    if not camera.width or not camera.height or not camera.image_data:
+        raise ValueError("Camera requires positive dimensions and image payload")
+    return CameraRecord(
+        camera.timestamp,
+        camera.frame_id,
+        camera.width,
+        camera.height,
+        camera.encoding,
+        bytes(camera.image_data),
+    )
+
+
+def _finite(value: float) -> float | None:
+    """The value, or None when it is NaN or infinite.
+
+    Unavailable GPS values are kept as None so recordings can use strict JSON
+    without inventing a numeric fix.
+    """
+    return value if isfinite(value) else None
+
+
+def _gps(gps: Any) -> GpsRecord:
+    """A GPS fix; a fix with a status of 0 or more needs valid coordinates."""
+    status = gps.status.status if gps.HasField("status") else None
+    lat, lon, alt = (_finite(v) for v in (gps.latitude, gps.longitude, gps.altitude))
+    if status is not None and status >= 0:
+        if lat is None or lon is None or not -90 <= lat <= 90 or not -180 <= lon <= 180:
+            raise ValueError("Invalid coordinates in GPS fix")
+    return GpsRecord(
+        gps.timestamp,
+        gps.frame_id,
+        lat,
+        lon,
+        alt,
+        status,
+        gps.status.service if gps.HasField("status") else None,
+        tuple(_finite(v) for v in gps.position_covariance),
+        gps.position_covariance_type,
+    )
+
+
+def _imu(imu: Any) -> ImuRecord:
+    """An IMU sample: acceleration and gyro required, orientation optional,
+    every value finite."""
     if not imu.HasField("accel") or not imu.HasField("gyro"):
         raise ValueError("IMU requires acceleration and angular velocity")
     acceleration = (imu.accel.x, imu.accel.y, imu.accel.z)
