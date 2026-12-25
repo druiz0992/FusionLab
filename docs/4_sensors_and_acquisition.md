@@ -1,7 +1,7 @@
 # 4. Sensors and acquisition
 
-Updated 2026-10-21 from the 2026-10-17 phone characterization and the
-2026-10-18 acquisition reference. Capture commands and options are in the
+Updated 2026-12-25 from the 2026-10-17 phone characterization, the 2026-10-18
+acquisition reference and a 2026-12-25 Wi-Fi test. Capture commands and options are in the
 [README](../README.md#sensor-stream).
 
 ## Sensor conventions and limitations
@@ -14,7 +14,7 @@ explicit in processing.
 | --- | --- | --- |
 | IMU | Approximately 50 Hz; gyro rad/s; acceleration in g, experimentally supported as gravity compensated; reported device axes +X right, +Y top, +Z out of screen | Exact acquisition timing, bias/filtering, absolute reference axes and independent accuracy |
 | Orientation | Hamilton x,y,z,w, body-to-reference interpretation supported by rotation/slide comparisons | Phone orientation is another estimate, not independent ground truth; app restart resets its reference |
-| RGB | Stored 1920×1080 JPEGs; display rotation leaves estimator pixels unchanged; USB sustained about 30 FPS in tested captures | Exposure timing, rolling shutter, camera identity/processing stability and independent calibration validation |
+| RGB | Stored 1920×1080 JPEGs; display rotation leaves estimator pixels unchanged; USB and 5 GHz Wi-Fi sustained about 30 FPS in tested captures | Exposure timing, rolling shutter, camera identity/processing stability and independent calibration validation |
 | Rear depth | Tested 16UC1 little-endian values support millimetres: central medians 496 and 1020 at measured 0.50 m and 1.00 m | Axial versus radial depth, invalid/saturated values, RGB registration, confidence and other modes |
 | GPS | Indoor reception and recording verified; fixes can be sparse and irregular | Outdoor accuracy, covariance-to-preview mapping, altitude datum and producer location sources |
 
@@ -23,8 +23,8 @@ calibrate bias or supply the specific force assumed by standard inertial
 preintegration. Treat reconnects/gaps as estimator discontinuities unless their
 reference continuity has been established.
 
-Combined RGB/depth/IMU recording worked over USB. Tested Wi-Fi RGB accumulated
-backlog. Nearest source timestamps are useful for inspection but do not establish
+Combined RGB/depth/IMU recording worked over USB; RGB and IMU also worked over
+5 GHz Wi-Fi (see [Wi-Fi or USB](#wi-fi-or-usb)). Nearest source timestamps are useful for inspection but do not establish
 exposure synchronization; RGB and depth must not be paired by frame index.
 Approximate edge agreement after resizing is not calibrated registration.
 
@@ -90,13 +90,41 @@ A normal Ctrl+C recording can have status `interrupted`.
 Folder layout and line format:
 [capture folder format](../src/sensor_stream/README.md#capture-folder-format).
 
+## Wi-Fi or USB
+
+| Sensors | Use |
+| --- | --- |
+| RGB and IMU | 5 GHz Wi-Fi or USB |
+| RGB, depth and IMU | USB; depth over Wi-Fi is untested at this rate |
+
+Tested on 2026-12-25 with one phone, laptop and home router, RGB (1920×1080) and
+IMU on, depth and GPS off:
+
+| Laptop's Wi-Fi band | Received for | RGB rate on arrival | Largest delay | Data rate |
+| --- | ---: | ---: | ---: | ---: |
+| 2.4 GHz, first try | 11 s | 16 FPS | 5 s, growing | 30 Mbit/s |
+| 2.4 GHz, second try | 20 s | 12 FPS | 12.5 s, growing | 28 Mbit/s |
+| 5 GHz | 17 s and 78 s | 30 FPS | 0.05 s | 82 Mbit/s |
+
+Delay is measured relative to the first sample. The phone sends about 30 images
+per second whatever the network can carry, so on a slow network they queue on the
+phone. The IMU shares the connection and is delayed with them. Both 2.4 GHz tries
+ended with an incomplete message (`assembly timed out`); the cause is unknown.
+The 5 GHz recording had no gaps while streaming and every image matched its saved
+hash. Range from the router was not measured.
+
+While recording, watch `camera_relative_delay_s` in the printed statistics: if it
+keeps growing, the network is too slow. Make one recording per walk. Stopping and
+restarting the stream in the app can keep the same connection, which leaves a
+silent gap in the recording instead of starting a new session.
+
 ## What is excluded
 
 Automatic sensor synchronization, camera/depth/IMU calibration, point-cloud
 support, localization, and general multisubscriber/network APIs are not supplied
 by this acquisition layer. Live RGB preview can drop display frames while the
 recorder retains delivered samples. Local skipping does not remove phone/network
-backlog. USB was the reliable tested choice for combined high-rate recordings.
+backlog.
 
 ## Wire protocol
 

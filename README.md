@@ -108,7 +108,7 @@ processing, not just the resolution.
 ### 1. Record
 
 ```bash
-# Wi-Fi: phone and laptop on the same network; the app sends to the laptop's LAN IP, port 5678.
+# Wi-Fi: phone and laptop on the same 5 GHz network; the app sends to the laptop's LAN IP, port 5678.
 sensor-stream listen --record --output-dir data/sessions/new_experiment
 # USB, with a live camera preview:
 sensor-stream listen --transport usb --live --record --output-dir data/sessions/new_experiment
@@ -117,8 +117,9 @@ sensor-stream listen --transport usb --live --record --output-dir data/sessions/
 Turn on the sensors you want in the app. Press Ctrl+C to stop; the listener drains
 and saves the remaining samples. Each recording becomes a new timestamped folder
 inside `--output-dir`. USB needs usbmuxd, a data-capable cable, an unlocked phone
-and trust/pairing when requested. For which transport held up at high rates, see
-[acquisition limits](docs/4_sensors_and_acquisition.md#what-is-excluded).
+and trust/pairing when requested. Use 5 GHz Wi-Fi for the camera: on 2.4 GHz the
+images fell further and further behind. See
+[Wi-Fi or USB](docs/4_sensors_and_acquisition.md#wi-fi-or-usb).
 
 ### 2. Check what was recorded
 
