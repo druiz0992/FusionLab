@@ -59,60 +59,13 @@ def integrate_position(
     Stationary intervals are explicit constraints supplied by the caller, not
     automatic detections. No route fitting or gravity subtraction is performed.
     """
-    if convention.acceleration_semantics != "gravity_compensated":
-        raise ValueError(
-            "Position experiment requires gravity-compensated acceleration"
-        )
-    if not isfinite(max_gap_s) or max_gap_s <= 0:
-        raise ValueError("max_gap_s must be finite and positive")
+    _check_settings(convention, max_gap_s)
     rows = list(samples)
     # Convert acceleration to SI once, before estimating bias or integrating motion.
     vectors = [convert_imu(row, convention).acceleration_m_s2 for row in rows]
     if stationary_intervals_s:
-        if not rows or len({(r.session_id, r.stream_id) for r in rows}) != 1:
-            raise ValueError(
-                "Stationary intervals currently require exactly one stream/session"
-            )
-        previous_end = -1.0
-        for start, end in stationary_intervals_s:
-            if (
-                not all(isfinite(x) for x in (start, end))
-                or not 0 <= start < end
-                or start < previous_end
-            ):
-                raise ValueError(
-                    "Stationary intervals must be ordered, nonoverlapping, finite and positive in duration"
-                )
-            count = sum(
-                start <= (r.source_time_ns - rows[0].source_time_ns) / 1e9 < end
-                for r in rows
-            )
-            if count < 2:
-                raise ValueError(
-                    "Each stationary interval requires at least two samples"
-                )
-            previous_end = end
-    bias = ZERO
-    selected = []
-    # A selected stationary interval estimates a constant body-frame offset.
-    if bias_interval_s is not None:
-        start, end = bias_interval_s
-        if not all(isfinite(v) for v in (start, end)) or not 0 <= start < end:
-            raise ValueError("Bias interval must satisfy 0 <= start < end")
-        if not rows:
-            raise ValueError("Cannot estimate bias from an empty capture")
-        first = rows[0]
-        selected = [
-            v
-            for row, v in zip(rows, vectors)
-            if (row.session_id, row.stream_id) == (first.session_id, first.stream_id)
-            and start <= (row.source_time_ns - first.source_time_ns) / 1e9 < end
-        ]
-        if len(selected) < 2:
-            raise ValueError(
-                "Bias interval requires at least two samples from the first stream"
-            )
-        bias = _vector3(mean(v[i] for v in selected) for i in range(3))
+        _check_stationary_intervals(rows, stationary_intervals_s)
+    bias, bias_samples = _estimate_bias(rows, vectors, bias_interval_s)
     states: dict[tuple[str, str], PositionEstimate] = {}
     estimates = []
     segment = 0
@@ -121,77 +74,173 @@ def integrate_position(
         stationary = any(
             start <= elapsed < end for start, end in stationary_intervals_s
         )
-        if row.orientation is None:
-            raise ValueError(
-                "Position experiment requires phone orientation on every sample"
-            )
-        q = normalize(row.orientation)
-        body = _vector3(a - b for a, b in zip(vector, bias))
-        # Embed acceleration as a pure quaternion: q * (a, 0) * q^-1.
-        # The input is already gravity compensated under this convention.
-        rotated = multiply(multiply(q, (*body, 0.0)), conjugate(q))[:3]
+        rotated = _reference_acceleration(row, vector, bias)
         key = (row.session_id, row.stream_id)
-        previous = states.get(key)
-        dt = (row.source_time_ns - previous.source_time_ns) / 1e9 if previous else 0
-        # Unknown motion across a gap cannot be reconstructed; restart position
-        # and velocity rather than carrying an estimate through missing time.
-        if previous is None or dt <= 0 or dt > max_gap_s:
-            segment += 1
-            current_segment, velocity, position = segment, ZERO, ZERO
-        else:
-            current_segment = previous.segment
-            # Trapezoidal integration uses the mean of the two endpoint accelerations.
-            velocity = _vector3(
-                v + 0.5 * (a + b) * dt
-                for v, a, b in zip(
-                    previous.velocity_m_s, previous.acceleration_reference_m_s2, rotated
-                )
-            )
-            # Constant linearly changing acceleration over the interval.
-            position = _vector3(
-                p + v * dt + (a / 3 + b / 6) * dt * dt
-                for p, v, a, b in zip(
-                    previous.position_m,
-                    previous.velocity_m_s,
-                    previous.acceleration_reference_m_s2,
-                    rotated,
-                )
-            )
-        # Save the unconstrained velocity for stop-entry diagnostics before applying
-        # the caller-supplied zero-velocity constraint.
-        pre_update_velocity = velocity
-        if stationary:
-            velocity = ZERO
-            # Hold position through consecutive stationary samples, but retain
-            # displacement accumulated while approaching the first stop sample.
-            if (
-                previous is not None
-                and previous.stationary
-                and previous.segment == current_segment
-            ):
-                position = previous.position_m
-        estimate = PositionEstimate(
-            row.session_id,
-            row.stream_id,
-            current_segment,
-            row.source_time_ns,
-            row.received_monotonic_ns,
-            rotated,
-            velocity,
-            position,
-            stationary,
-            pre_update_velocity,
+        estimate, segment = _integrate_sample(
+            row, rotated, states.get(key), segment, max_gap_s, stationary
         )
         estimates.append(estimate)
         states[key] = estimate
     return DeadReckoningResult(
         estimates,
         bias,
-        len(selected),
+        bias_samples,
         convention.acceleration_unit,
         bias_interval_s,
         stationary_intervals_s,
     )
+
+
+def _check_settings(convention: MeasurementConvention, max_gap_s: float) -> None:
+    """Gravity-compensated input and a finite, positive gap limit (seconds)."""
+    if convention.acceleration_semantics != "gravity_compensated":
+        raise ValueError(
+            "Position experiment requires gravity-compensated acceleration"
+        )
+    if not isfinite(max_gap_s) or max_gap_s <= 0:
+        raise ValueError("max_gap_s must be finite and positive")
+
+
+def _check_stationary_intervals(
+    rows: list[ImuSample], intervals: tuple[tuple[float, float], ...]
+) -> None:
+    """One stream; ordered, non-overlapping intervals (seconds from the first
+    sample) with at least two samples each."""
+    if not rows or len({(r.session_id, r.stream_id) for r in rows}) != 1:
+        raise ValueError(
+            "Stationary intervals currently require exactly one stream/session"
+        )
+    previous_end = -1.0
+    for start, end in intervals:
+        if (
+            not all(isfinite(x) for x in (start, end))
+            or not 0 <= start < end
+            or start < previous_end
+        ):
+            raise ValueError(
+                "Stationary intervals must be ordered, nonoverlapping, finite and positive in duration"
+            )
+        count = sum(
+            start <= (r.source_time_ns - rows[0].source_time_ns) / 1e9 < end
+            for r in rows
+        )
+        if count < 2:
+            raise ValueError("Each stationary interval requires at least two samples")
+        previous_end = end
+
+
+def _estimate_bias(
+    rows: list[ImuSample],
+    vectors: list[Vector3],
+    interval_s: tuple[float, float] | None,
+) -> tuple[Vector3, int]:
+    """Mean body-frame acceleration (m/s²) over a stationary interval of the
+    first stream, and the number of samples used; zero without an interval."""
+    if interval_s is None:
+        return ZERO, 0
+    start, end = interval_s
+    if not all(isfinite(v) for v in (start, end)) or not 0 <= start < end:
+        raise ValueError("Bias interval must satisfy 0 <= start < end")
+    if not rows:
+        raise ValueError("Cannot estimate bias from an empty capture")
+    first = rows[0]
+    selected = [
+        v
+        for row, v in zip(rows, vectors)
+        if (row.session_id, row.stream_id) == (first.session_id, first.stream_id)
+        and start <= (row.source_time_ns - first.source_time_ns) / 1e9 < end
+    ]
+    if len(selected) < 2:
+        raise ValueError(
+            "Bias interval requires at least two samples from the first stream"
+        )
+    return _vector3(mean(v[i] for v in selected) for i in range(3)), len(selected)
+
+
+def _reference_acceleration(row: ImuSample, vector: Vector3, bias: Vector3) -> Vector3:
+    """Bias-corrected acceleration rotated from the body into the phone's
+    reference frame (m/s²): q * (a, 0) * q^-1, with q the phone orientation.
+    The input is already gravity compensated under this convention."""
+    if row.orientation is None:
+        raise ValueError(
+            "Position experiment requires phone orientation on every sample"
+        )
+    q = normalize(row.orientation)
+    body = _vector3(a - b for a, b in zip(vector, bias))
+    x, y, z, _ = multiply(multiply(q, (*body, 0.0)), conjugate(q))
+    return x, y, z
+
+
+def _integrate_sample(
+    row: ImuSample,
+    rotated: Vector3,
+    previous: PositionEstimate | None,
+    segment: int,
+    max_gap_s: float,
+    stationary: bool,
+) -> tuple[PositionEstimate, int]:
+    """One integration step for a stream; returns the estimate and the latest
+    segment number (incremented when this sample starts a new segment)."""
+    dt = (row.source_time_ns - previous.source_time_ns) / 1e9 if previous else 0
+    # Unknown motion across a gap cannot be reconstructed; restart position
+    # and velocity rather than carrying an estimate through missing time.
+    if previous is None or dt <= 0 or dt > max_gap_s:
+        segment += 1
+        current_segment, velocity, position = segment, ZERO, ZERO
+    else:
+        current_segment = previous.segment
+        velocity, position = _trapezoid_step(previous, rotated, dt)
+    # Save the unconstrained velocity for stop-entry diagnostics before applying
+    # the caller-supplied zero-velocity constraint.
+    pre_update_velocity = velocity
+    if stationary:
+        velocity = ZERO
+        # Hold position through consecutive stationary samples, but retain
+        # displacement accumulated while approaching the first stop sample.
+        if (
+            previous is not None
+            and previous.stationary
+            and previous.segment == current_segment
+        ):
+            position = previous.position_m
+    estimate = PositionEstimate(
+        row.session_id,
+        row.stream_id,
+        current_segment,
+        row.source_time_ns,
+        row.received_monotonic_ns,
+        rotated,
+        velocity,
+        position,
+        stationary,
+        pre_update_velocity,
+    )
+    return estimate, segment
+
+
+def _trapezoid_step(
+    previous: PositionEstimate, acceleration: Vector3, dt: float
+) -> tuple[Vector3, Vector3]:
+    """Velocity and position after `dt` seconds, with acceleration changing
+    linearly from the previous sample's to `acceleration` (m/s²)."""
+    # Trapezoidal velocity: the mean of the two endpoint accelerations.
+    velocity = _vector3(
+        v + 0.5 * (a + b) * dt
+        for v, a, b in zip(
+            previous.velocity_m_s, previous.acceleration_reference_m_s2, acceleration
+        )
+    )
+    # Exact position for linearly changing acceleration over the interval.
+    position = _vector3(
+        p + v * dt + (a / 3 + b / 6) * dt * dt
+        for p, v, a, b in zip(
+            previous.position_m,
+            previous.velocity_m_s,
+            previous.acceleration_reference_m_s2,
+            acceleration,
+        )
+    )
+    return velocity, position
 
 
 def summarize(result: DeadReckoningResult) -> dict:
@@ -203,6 +252,7 @@ def summarize(result: DeadReckoningResult) -> dict:
     stationary = []
     transitions = []
     last_stop = None
+    previous_interval: tuple[float, float] | None = None
     origin = result.estimates[0].source_time_ns if result.estimates else 0
     for start, end in result.stationary_intervals_s:
         rows = [

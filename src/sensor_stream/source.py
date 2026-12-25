@@ -1,10 +1,12 @@
 """Single-device asynchronous TCP source."""
 
+from __future__ import annotations
+
 import asyncio
 from collections import deque
 from dataclasses import replace
 from time import monotonic, monotonic_ns, time_ns
-from typing import AsyncIterator, Self
+from typing import AsyncIterator, Callable, Self
 from uuid import uuid4
 
 from .config import ReceiverConfig
@@ -22,10 +24,132 @@ from .models import (
     StreamDescriptor,
     StreamStarted,
 )
-from .protocol.decoder import decode_message, GpsRecord, CameraRecord, DepthRecord
+from .protocol.decoder import (
+    CameraRecord,
+    DepthRecord,
+    GpsRecord,
+    ImuRecord,
+    decode_message,
+)
 from .protocol.framing import ChunkParser
 from .stats import SourceStats
 from .protocol.usb import UsbParser, connect_phone
+
+Record = ImuRecord | GpsRecord | CameraRecord | DepthRecord
+Descriptor = (
+    StreamDescriptor
+    | GpsStreamDescriptor
+    | CameraStreamDescriptor
+    | DepthStreamDescriptor
+)
+# Stream declaration type for each sensor kind: (stream ID, session, frame ID).
+DESCRIPTOR_TYPES: dict[str, Callable[[str, str, str], Descriptor]] = {
+    "imu": StreamDescriptor,
+    "gps": GpsStreamDescriptor,
+    "camera": CameraStreamDescriptor,
+    "depth": DepthStreamDescriptor,
+}
+
+
+class _Rate:
+    """Samples counted since the first one of a kind, for its observed rate."""
+
+    def __init__(self) -> None:
+        self.first_receive: int | None = None
+        self.samples = 0
+
+    def add(self, received: int) -> float:
+        """Count a sample received at `received` (monotonic ns); the observed
+        rate in Hz, 0 until time has passed since the first sample."""
+        self.samples += 1
+        if self.first_receive is None:
+            self.first_receive = received
+        elapsed = self.elapsed_s(received)
+        return (self.samples - 1) / elapsed if elapsed > 0 else 0.0
+
+    def elapsed_s(self, received: int) -> float:
+        """Seconds from the first sample to `received`."""
+        assert self.first_receive is not None  # set by the first add()
+        return (received - self.first_receive) / 1e9
+
+
+class _Connection:
+    """State of one accepted connection (one session)."""
+
+    def __init__(self, session: str) -> None:
+        self.session = session
+        self.descriptors: dict[tuple[str, str], Descriptor] = {}
+        # Latest source timestamp per (kind, frame), to count regressions.
+        self.previous_times: dict[tuple[str, str], int] = {}
+        self.rates = {kind: _Rate() for kind in DESCRIPTOR_TYPES}
+        self.camera_first_source: int | None = None
+
+
+def _kind(record: Record) -> str:
+    """ "imu", "gps", "camera" or "depth"."""
+    if isinstance(record, DepthRecord):
+        return "depth"
+    if isinstance(record, CameraRecord):
+        return "camera"
+    if isinstance(record, GpsRecord):
+        return "gps"
+    return "imu"
+
+
+def _sample(
+    record: Record, stream_id: str, session: str, received: int, unix: int
+) -> SensorEvent:
+    """The sample event for a decoded record, stamped with laptop receive
+    times (monotonic and Unix, ns) next to the phone's source time."""
+    if isinstance(record, DepthRecord):
+        return DepthSample(
+            stream_id,
+            session,
+            record.timestamp,
+            received,
+            unix,
+            record.width,
+            record.height,
+            record.encoding,
+            record.depth_data,
+        )
+    if isinstance(record, CameraRecord):
+        return CameraSample(
+            stream_id,
+            session,
+            record.timestamp,
+            received,
+            unix,
+            record.width,
+            record.height,
+            record.encoding,
+            record.image_data,
+        )
+    if isinstance(record, GpsRecord):
+        return GpsSample(
+            stream_id,
+            session,
+            record.timestamp,
+            received,
+            unix,
+            record.latitude,
+            record.longitude,
+            record.altitude,
+            record.status,
+            record.service,
+            record.covariance,
+            record.covariance_type,
+        )
+    return ImuSample(
+        stream_id,
+        session,
+        record.timestamp,
+        received,
+        unix,
+        record.acceleration,
+        record.angular_velocity,
+        record.orientation,
+    )
 
 
 class SensorStreamSource:
@@ -195,32 +319,15 @@ class SensorStreamSource:
     async def _receive(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, rejected: bool
     ) -> None:
-        # A new connection gets a new session, even for the same device/frame ID.
-        # This makes reconnects explicit to recording and integration consumers.
-        session = uuid4().hex
-        parser = (
-            UsbParser(self.config)
-            if self.config.transport == "usb"
-            else ChunkParser(self.config)
-        )
-        descriptors: dict[
-            tuple[str, str],
-            StreamDescriptor
-            | GpsStreamDescriptor
-            | CameraStreamDescriptor
-            | DepthStreamDescriptor,
-        ] = {}
-        previous_times: dict[tuple[str, str], int] = {}
-        gps_first_receive: int | None = None
-        gps_samples = 0
-        camera_first_receive: int | None = None
-        camera_samples = 0
-        camera_first_source: int | None = None
-        depth_first_receive: int | None = None
-        depth_samples = 0
+        """Serve one connection until it closes, fails or the source stops.
+
+        A new connection gets a new session, even for the same device/frame ID,
+        so reconnects are explicit to recording and integration consumers. An
+        accepted connection always ends with a SourceDiscontinuity giving the
+        reason; protocol and transport errors end only this connection.
+        """
+        connection = _Connection(uuid4().hex)
         disconnect_reason = "peer closed connection"
-        first_receive: int | None = None
-        samples = 0
         if not rejected:
             self._count(connections=1)
             self._stats = replace(
@@ -236,189 +343,7 @@ class SensorStreamSource:
             if rejected:
                 self._count(rejected_connections=1)
                 return
-            while not self._closed and self._failure is None:
-                try:
-                    data = await asyncio.wait_for(reader.read(65536), timeout=0.2)
-                except TimeoutError:
-                    parser.check_timeout(monotonic())
-                    continue
-                # A ready read can finish while aclose() is stopping producers.
-                # Do not decode/count samples that _emit() would refuse after close.
-                if self._closed or self._failure is not None:
-                    break
-                if not data:
-                    parser.finish()
-                    break
-                # Capture laptop timing once per socket read. Monotonic time measures
-                # intervals; Unix time provides a wall-clock reference for the recording.
-                received, unix = monotonic_ns(), time_ns()
-                self._count(bytes_received=len(data))
-                self._stats = replace(self._stats, last_receive_monotonic_ns=received)
-                for payload in parser.feed(data, monotonic()):
-                    self._count(messages_received=1)
-                    try:
-                        record = decode_message(payload)
-                    except ValueError:
-                        self._count(malformed_messages=1)
-                        continue
-                    if record is None:
-                        self._count(unsupported_messages=1)
-                        continue
-                    kind = (
-                        "depth"
-                        if isinstance(record, DepthRecord)
-                        else (
-                            "camera"
-                            if isinstance(record, CameraRecord)
-                            else "gps" if isinstance(record, GpsRecord) else "imu"
-                        )
-                    )
-                    # Sensor kind is part of the key because different sensors may report
-                    # the same frame name while still needing distinct stream declarations.
-                    stream_key = (kind, record.frame_id)
-                    previous_time = previous_times.get(stream_key)
-                    if previous_time is not None and record.timestamp < previous_time:
-                        self._count(timestamp_regressions=1)
-                    previous_times[stream_key] = record.timestamp
-                    descriptor = descriptors.get(stream_key)
-                    if descriptor is None:
-                        descriptor_type = (
-                            DepthStreamDescriptor
-                            if kind == "depth"
-                            else (
-                                CameraStreamDescriptor
-                                if kind == "camera"
-                                else (
-                                    GpsStreamDescriptor
-                                    if kind == "gps"
-                                    else StreamDescriptor
-                                )
-                            )
-                        )
-                        descriptor = descriptor_type(
-                            f"{session}:{kind}:{len(descriptors)}",
-                            session,
-                            record.frame_id,
-                        )
-                        descriptors[stream_key] = descriptor
-                        # Emit the declaration before its first sample so consumers know the stream.
-                        self._emit(StreamStarted(descriptor))
-                    if isinstance(record, DepthRecord):
-                        self._emit(
-                            DepthSample(
-                                descriptor.stream_id,
-                                session,
-                                record.timestamp,
-                                received,
-                                unix,
-                                record.width,
-                                record.height,
-                                record.encoding,
-                                record.depth_data,
-                            )
-                        )
-                        self._count(decoded_samples=1, decoded_depth_samples=1)
-                        depth_samples += 1
-                        if depth_first_receive is None:
-                            depth_first_receive = received
-                        elapsed = (received - depth_first_receive) / 1e9
-                        self._stats = replace(
-                            self._stats,
-                            observed_depth_rate_hz=(
-                                (depth_samples - 1) / elapsed if elapsed > 0 else 0.0
-                            ),
-                        )
-                        if self._failure:
-                            break
-                        continue
-                    if isinstance(record, CameraRecord):
-                        self._emit(
-                            CameraSample(
-                                descriptor.stream_id,
-                                session,
-                                record.timestamp,
-                                received,
-                                unix,
-                                record.width,
-                                record.height,
-                                record.encoding,
-                                record.image_data,
-                            )
-                        )
-                        self._count(decoded_samples=1, decoded_camera_samples=1)
-                        camera_samples += 1
-                        if camera_first_receive is None:
-                            camera_first_receive = received
-                        if camera_first_source is None:
-                            camera_first_source = record.timestamp
-                        elapsed = (received - camera_first_receive) / 1e9
-                        self._stats = replace(
-                            self._stats,
-                            observed_camera_rate_hz=(
-                                (camera_samples - 1) / elapsed if elapsed > 0 else 0.0
-                            ),
-                            camera_relative_delay_s=elapsed
-                            - (record.timestamp - camera_first_source) / 1e9,
-                        )
-                        if self._failure:
-                            break
-                        continue
-                    if isinstance(record, GpsRecord):
-                        self._emit(
-                            GpsSample(
-                                descriptor.stream_id,
-                                session,
-                                record.timestamp,
-                                received,
-                                unix,
-                                record.latitude,
-                                record.longitude,
-                                record.altitude,
-                                record.status,
-                                record.service,
-                                record.covariance,
-                                record.covariance_type,
-                            )
-                        )
-                        self._count(decoded_samples=1, decoded_gps_samples=1)
-                        gps_samples += 1
-                        if gps_first_receive is None:
-                            gps_first_receive = received
-                        elapsed = (received - gps_first_receive) / 1e9
-                        self._stats = replace(
-                            self._stats,
-                            observed_gps_rate_hz=(
-                                (gps_samples - 1) / elapsed if elapsed > 0 else 0.0
-                            ),
-                        )
-                        if self._failure:
-                            break
-                        continue
-                    self._emit(
-                        ImuSample(
-                            descriptor.stream_id,
-                            session,
-                            record.timestamp,
-                            received,
-                            unix,
-                            record.acceleration,
-                            record.angular_velocity,
-                            record.orientation,
-                        )
-                    )
-                    self._count(decoded_samples=1, decoded_imu_samples=1)
-                    samples += 1
-                    if first_receive is None:
-                        first_receive = received
-                    elapsed = (received - first_receive) / 1e9
-                    self._stats = replace(
-                        self._stats,
-                        observed_rate_hz=(
-                            (samples - 1) / elapsed if elapsed > 0 else 0.0
-                        ),
-                    )
-                    if self._failure:
-                        break
+            await self._read_loop(reader, connection)
         except ProtocolError as exc:
             self._count(protocol_errors=1)
             disconnect_reason = f"ProtocolError: {exc}"
@@ -435,12 +360,114 @@ class SensorStreamSource:
         finally:
             if not rejected:
                 self._stats = replace(self._stats, connected=False)
-                self._emit(SourceDiscontinuity(session, disconnect_reason))
+                self._emit(SourceDiscontinuity(connection.session, disconnect_reason))
             writer.close()
             try:
                 await writer.wait_closed()
             except OSError:
                 pass
+
+    async def _read_loop(
+        self, reader: asyncio.StreamReader, connection: _Connection
+    ) -> None:
+        """Read socket data and handle every complete message, until the peer
+        closes or the source stops; raises ProtocolError for broken framing."""
+        parser = (
+            UsbParser(self.config)
+            if self.config.transport == "usb"
+            else ChunkParser(self.config)
+        )
+        while not self._closed and self._failure is None:
+            try:
+                data = await asyncio.wait_for(reader.read(65536), timeout=0.2)
+            except TimeoutError:
+                parser.check_timeout(monotonic())
+                continue
+            # A ready read can finish while aclose() is stopping producers.
+            # Do not decode/count samples that _emit() would refuse after close.
+            if self._closed or self._failure is not None:
+                break
+            if not data:
+                parser.finish()
+                break
+            # Capture laptop timing once per socket read. Monotonic time measures
+            # intervals; Unix time provides a wall-clock reference for the recording.
+            received, unix = monotonic_ns(), time_ns()
+            self._count(bytes_received=len(data))
+            self._stats = replace(self._stats, last_receive_monotonic_ns=received)
+            for payload in parser.feed(data, monotonic()):
+                self._handle_message(payload, connection, received, unix)
+                if self._failure:
+                    break
+
+    def _handle_message(
+        self, payload: bytes, connection: _Connection, received: int, unix: int
+    ) -> None:
+        """Decode one message and emit its sample (and, first, its stream's
+        declaration); malformed and unsupported messages are only counted."""
+        self._count(messages_received=1)
+        try:
+            record = decode_message(payload)
+        except ValueError:
+            self._count(malformed_messages=1)
+            return
+        if record is None:
+            self._count(unsupported_messages=1)
+            return
+        kind = _kind(record)
+        # Sensor kind is part of the key because different sensors may report
+        # the same frame name while still needing distinct stream declarations.
+        stream_key = (kind, record.frame_id)
+        previous_time = connection.previous_times.get(stream_key)
+        if previous_time is not None and record.timestamp < previous_time:
+            self._count(timestamp_regressions=1)
+        connection.previous_times[stream_key] = record.timestamp
+        descriptor = self._descriptor(connection, stream_key)
+        self._emit(
+            _sample(record, descriptor.stream_id, connection.session, received, unix)
+        )
+        self._count(decoded_samples=1, **{f"decoded_{kind}_samples": 1})
+        self._update_rate(kind, connection, record, received)
+
+    def _descriptor(
+        self, connection: _Connection, stream_key: tuple[str, str]
+    ) -> Descriptor:
+        """The stream's descriptor; a new one is emitted before its first sample
+        so consumers know the stream."""
+        descriptor = connection.descriptors.get(stream_key)
+        if descriptor is None:
+            kind, frame_id = stream_key
+            descriptor = DESCRIPTOR_TYPES[kind](
+                f"{connection.session}:{kind}:{len(connection.descriptors)}",
+                connection.session,
+                frame_id,
+            )
+            connection.descriptors[stream_key] = descriptor
+            self._emit(StreamStarted(descriptor))
+        return descriptor
+
+    def _update_rate(
+        self, kind: str, connection: _Connection, record: Record, received: int
+    ) -> None:
+        """Update the kind's observed rate (Hz) since its first sample; for the
+        camera also the delay growth of receive time over source time (s)."""
+        rate = connection.rates[kind].add(received)
+        if kind == "imu":
+            self._stats = replace(self._stats, observed_rate_hz=rate)
+        elif kind == "gps":
+            self._stats = replace(self._stats, observed_gps_rate_hz=rate)
+        elif kind == "depth":
+            self._stats = replace(self._stats, observed_depth_rate_hz=rate)
+        else:
+            if connection.camera_first_source is None:
+                connection.camera_first_source = record.timestamp
+            elapsed = connection.rates[kind].elapsed_s(received)
+            self._stats = replace(
+                self._stats,
+                observed_camera_rate_hz=rate,
+                camera_relative_delay_s=elapsed
+                - (record.timestamp - connection.camera_first_source) / 1e9,
+            )
 
     async def aclose(self, *, drain: bool = False) -> tuple[SensorEvent, ...]:
         """Stop reception; optionally return queued events for final persistence.

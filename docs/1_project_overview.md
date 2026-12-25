@@ -96,7 +96,9 @@ src/fusionlab/
     ground_truth.py                    timestamp association and segment Sim(3) scoring
     vo_evaluation.py                   saved-run metrics and jump inspection
     vo_reports.py                      failure and geometry audit reports for a VO run
-    vo_motion_diagnostics.py           common-map, CV, spatial and gyro analysis
+    vo_motion_diagnostics.py           replays a run and compares pose hypotheses per frame
+    motion_checks.py                   CV prediction, pose scoring, spatial spread, gyro rotation
+    vo_motion_report.py                findings, HTML event page and plots of the diagnostics
     map_maintenance.py                 landmark creation, reference age, parallax use
   visualization/
     visualization_adapter.py           exports to fusion_viewer messages

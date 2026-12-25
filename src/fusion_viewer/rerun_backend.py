@@ -19,6 +19,15 @@ from .models import (
     Particles2D,
 )
 
+# A dynamic entity's value is cleared after this long without a new sample.
+STALE_NS = 500_000_000
+# Pose dot and arrow colours (RGB) by role.
+POSE_COLORS = {
+    "estimate": [255, 170, 30],
+    "reference": [70, 180, 255],
+    "ground_truth": [80, 230, 100],
+}
+
 
 class RerunSink:
     """Translate validated viewer messages into Rerun entities and timelines."""
@@ -164,164 +173,196 @@ class RerunSink:
         )
 
     def publish(self, run: str, message: Message) -> None:
-        """Log one message as the matching Rerun entity."""
-        rr = self.rr
+        """Log one message as the matching Rerun entity.
+
+        Steps: update the layout for a new orientation entity or spatial frame,
+        clear the run when its segment changes, check the entity's clock and
+        order, expire a stale value, then draw the payload.
+        """
         time = message.time
         if isinstance(message, OrientationSample):
-            entity = (run, message.entity_id)
-            if entity not in self.orientation_entities:
-                self.orientation_entities.add(entity)
-                self.stream.send_blueprint(
-                    self._layout(), make_active=True, make_default=True
-                )
-        # Clear stale geometry across reconnects instead of implying continuity.
+            self._add_orientation_entity((run, message.entity_id))
+        self._start_segment(run, time)
+        path = self._entity_path(run, message)
+        key = (run, message.entity_id)
+        self._expire_stale(key, path, message)
+        self.last[key] = time
+        self._log_payload(run, path, message)
+
+    def _send_layout(self) -> None:
+        """Make the current layout the active and default blueprint."""
+        self.stream.send_blueprint(self._layout(), make_active=True, make_default=True)
+
+    def _add_orientation_entity(self, entity: tuple[str, str]) -> None:
+        """A new orientation entity gets its own 3-D view in the layout."""
+        if entity not in self.orientation_entities:
+            self.orientation_entities.add(entity)
+            self._send_layout()
+
+    def _start_segment(self, run: str, time: SampleTime) -> None:
+        """Set the playback time; clear stale geometry when the segment changes
+        (a reconnect) instead of implying continuity."""
         previous_segment = self.segments.get(run)
         self._time(time)
         if previous_segment is not None and previous_segment != time.segment_id:
-            self.stream.log(f"runs/{run}", rr.Clear(recursive=True))
+            self.stream.log(f"runs/{run}", self.rr.Clear(recursive=True))
         self.segments[run] = time.segment_id
-        path = f"runs/{run}/{message.entity_id}"
-        # Put each metric frame in its own subtree so unrelated XY coordinates
-        # appear in separate views instead of sharing a misleading origin.
-        if isinstance(message, (Map2D, Pose2D, Trajectory2D, Particles2D)):
-            path = f"runs/{run}/localization/{message.frame_id}/{message.entity_id}"
-            frame = (run, message.frame_id)
-            if frame not in self.localization_frames:
-                self.localization_frames.add(frame)
-                self.stream.send_blueprint(
-                    self._layout(), make_active=True, make_default=True
-                )
-        key = (run, message.entity_id)
-        previous = self.last.get(key)
-        # A common display timeline requires the producer to align clocks first.
-        if previous and time.clock_id != previous.clock_id:
+
+    def _entity_path(self, run: str, message: Message) -> str:
+        """Entity path; each metric frame gets its own subtree (and view) so
+        unrelated XY coordinates never share a misleading origin."""
+        if not isinstance(message, (Map2D, Pose2D, Trajectory2D, Particles2D)):
+            return f"runs/{run}/{message.entity_id}"
+        frame = (run, message.frame_id)
+        if frame not in self.localization_frames:
+            self.localization_frames.add(frame)
+            self._send_layout()
+        return f"runs/{run}/localization/{message.frame_id}/{message.entity_id}"
+
+    def _expire_stale(self, key: tuple[str, str], path: str, message: Message) -> None:
+        """Check the entity's clock and order; clear it after a half-second gap.
+
+        A common display timeline requires the producer to align clocks first.
+        Without the clear, Rerun would keep showing a dynamic entity's last
+        value until its next sample (maps are static and never expire).
+        """
+        time, previous = message.time, self.last.get(key)
+        if not previous:
+            return
+        if time.clock_id != previous.clock_id:
             raise ValueError("Explicit clock alignment required")
-        if previous and time.ticks_ns < previous.ticks_ns:
+        if time.ticks_ns < previous.ticks_ns:
             raise ValueError("Backend expects monotonically ordered entity timestamps")
-        # Expire a dynamic entity after a half-second gap; otherwise Rerun would
-        # keep showing its last value until the next sample arrives.
-        if (
-            previous
-            and not isinstance(message, Map2D)
-            and time.ticks_ns - previous.ticks_ns > 500_000_000
-        ):
-            self.stream.set_time(
-                "playback",
-                duration=self.np.timedelta64(previous.ticks_ns + 500_000_000, "ns"),
-            )
-            self.stream.log(path, rr.Clear(recursive=True))
-            self._time(time)
-        self.last[key] = time
+        if isinstance(message, Map2D) or time.ticks_ns - previous.ticks_ns <= STALE_NS:
+            return
+        self.stream.set_time(
+            "playback",
+            duration=self.np.timedelta64(previous.ticks_ns + STALE_NS, "ns"),
+        )
+        self.stream.log(path, self.rr.Clear(recursive=True))
+        self._time(time)
+
+    def _log_payload(self, run: str, path: str, message: Message) -> None:
+        """Draw the message with the Rerun archetype of its type."""
         if isinstance(message, Map2D):
-            if message.walls:
-                self.stream.log(
-                    path, rr.LineStrips2D(message.walls, colors=[180, 180, 180])
-                )
-            else:
-                self.stream.log(path, rr.Clear(recursive=True))
+            self._log_lines(path, message.walls, [180, 180, 180], minimum=1)
         elif isinstance(message, Pose2D):
-            from math import cos, sin
-
-            color = {
-                "estimate": [255, 170, 30],
-                "reference": [70, 180, 255],
-                "ground_truth": [80, 230, 100],
-            }[message.role]
-            self.stream.log(path, rr.Points2D([message.xy], colors=color, radii=0.08))
-            self.stream.log(
-                path + "/heading",
-                rr.Arrows2D(
-                    origins=[message.xy],
-                    vectors=[
-                        [0.4 * cos(message.heading_rad), 0.4 * sin(message.heading_rad)]
-                    ],
-                    colors=color,
-                ),
-            )
+            self._log_pose(path, message)
         elif isinstance(message, Trajectory2D):
-            if len(message.points) >= 2:
-                self.stream.log(
-                    path, rr.LineStrips2D([message.points], colors=[255, 170, 30])
-                )
-            else:
-                self.stream.log(path, rr.Clear(recursive=True))
+            self._log_lines(path, [message.points], [255, 170, 30], minimum=2)
         elif isinstance(message, Particles2D):
-            from math import cos, sin
-
-            if not message.poses:
-                self.stream.log(path, rr.Clear(recursive=True))
-            else:
-                weights = self.np.asarray(message.weights)
-                # Relative visual emphasis only; this does not renormalize the
-                # producer's probability distribution or change its estimates.
-                weights = weights / weights.max()
-                colors = self.np.array(
-                    [
-                        [100, 100 + int(155 * w), 255, 80 + int(175 * w)]
-                        for w in weights
-                    ],
-                    dtype="uint8",
-                )
-                xy = [p[:2] for p in message.poses]
-                self.stream.log(
-                    path, rr.Points2D(xy, colors=colors, radii=0.025 + 0.04 * weights)
-                )
-                self.stream.log(
-                    path + "/headings",
-                    rr.Arrows2D(
-                        origins=xy,
-                        vectors=[
-                            [0.15 * cos(p[2]), 0.15 * sin(p[2])] for p in message.poses
-                        ],
-                        colors=colors,
-                    ),
-                )
+            self._log_particles(path, message)
         elif isinstance(message, ScalarSample):
-            self.stream.log(path, rr.Scalars(message.value))
+            self.stream.log(path, self.rr.Scalars(message.value))
         elif isinstance(message, ImageSample):
             self.stream.log(
                 path,
-                rr.EncodedImage(contents=message.data, media_type=message.encoding),
+                self.rr.EncodedImage(
+                    contents=message.data, media_type=message.encoding
+                ),
             )
         elif isinstance(message, DepthSample):
-            # Decode the declared byte order and pixel type before reshaping to rows.
-            # The float copy allows invalid pixels to be hidden with NaN.
-            dtype = ("<" if message.byte_order == "little" else ">") + (
-                "u2" if message.encoding == "16UC1" else "f4"
-            )
-            image = (
-                self.np.frombuffer(message.data, dtype=dtype)
-                .astype("float32")
-                .reshape(message.height, message.width)
-            )
-            image[~self.np.isfinite(image) | (image <= 0)] = self.np.nan
-            self.stream.log(
-                path,
-                rr.DepthImage(
-                    image,
-                    # Rerun expects raw units per metre; our public API stores metres per unit.
-                    meter=(
-                        1 / message.metres_per_unit if message.metres_per_unit else None
-                    ),
-                ),
-            )
+            self._log_depth(path, message)
         elif isinstance(message, OrientationSample):
-            self.stream.log(
-                path,
-                rr.Transform3D(quaternion=rr.Quaternion(xyzw=message.quaternion_xyzw)),
-            )
-            self.stream.log(
-                path + "/axes",
-                rr.Arrows3D(
-                    origins=[[0, 0, 0]] * 3,
-                    vectors=[[0.2, 0, 0], [0, 0.2, 0], [0, 0, 0.2]],
-                    colors=[[255, 60, 60], [60, 255, 60], [60, 100, 255]],
-                    labels=["X", "Y", "Z"],
-                ),
-            )
+            self._log_orientation(path, message)
         elif isinstance(message, SegmentBoundary):
-            self.stream.log(f"runs/{run}", rr.Clear(recursive=True))
-            self.stream.log("events", rr.TextLog(message.reason))
+            self.stream.log(f"runs/{run}", self.rr.Clear(recursive=True))
+            self.stream.log("events", self.rr.TextLog(message.reason))
+
+    def _log_lines(
+        self, path: str, strips: Any, color: list[int], *, minimum: int
+    ) -> None:
+        """Line strips (map walls, a path), or a clear when there are too few
+        (`minimum`: walls need one strip, a path two points)."""
+        count = len(strips) if minimum == 1 else len(strips[0])
+        if count >= minimum:
+            self.stream.log(path, self.rr.LineStrips2D(strips, colors=color))
+        else:
+            self.stream.log(path, self.rr.Clear(recursive=True))
+
+    def _log_pose(self, path: str, message: Pose2D) -> None:
+        """A dot coloured by role, with a 0.4-unit heading arrow."""
+        from math import cos, sin
+
+        color = POSE_COLORS[message.role]
+        self.stream.log(path, self.rr.Points2D([message.xy], colors=color, radii=0.08))
+        heading = message.heading_rad
+        self.stream.log(
+            path + "/heading",
+            self.rr.Arrows2D(
+                origins=[message.xy],
+                vectors=[[0.4 * cos(heading), 0.4 * sin(heading)]],
+                colors=color,
+            ),
+        )
+
+    def _log_particles(self, path: str, message: Particles2D) -> None:
+        """Particles as dots and heading arrows, larger and brighter by weight."""
+        from math import cos, sin
+
+        if not message.poses:
+            self.stream.log(path, self.rr.Clear(recursive=True))
+            return
+        np = self.np
+        # Relative visual emphasis only; this does not renormalize the
+        # producer's probability distribution or change its estimates.
+        weights = np.asarray(message.weights)
+        weights = weights / weights.max()
+        colors = np.array(
+            [[100, 100 + int(155 * w), 255, 80 + int(175 * w)] for w in weights],
+            dtype="uint8",
+        )
+        xy = [p[:2] for p in message.poses]
+        self.stream.log(
+            path, self.rr.Points2D(xy, colors=colors, radii=0.025 + 0.04 * weights)
+        )
+        self.stream.log(
+            path + "/headings",
+            self.rr.Arrows2D(
+                origins=xy,
+                vectors=[[0.15 * cos(p[2]), 0.15 * sin(p[2])] for p in message.poses],
+                colors=colors,
+            ),
+        )
+
+    def _log_depth(self, path: str, message: DepthSample) -> None:
+        """A depth image; zero, negative and non-finite pixels are hidden.
+
+        The declared byte order and pixel type are decoded before reshaping to
+        rows; the float copy allows invalid pixels to become NaN.
+        """
+        np = self.np
+        dtype = ("<" if message.byte_order == "little" else ">") + (
+            "u2" if message.encoding == "16UC1" else "f4"
+        )
+        image = (
+            np.frombuffer(message.data, dtype=dtype)
+            .astype("float32")
+            .reshape(message.height, message.width)
+        )
+        image[~np.isfinite(image) | (image <= 0)] = np.nan
+        # Rerun expects raw units per metre; the public API stores metres per unit.
+        scale = message.metres_per_unit
+        self.stream.log(
+            path, self.rr.DepthImage(image, meter=1 / scale if scale else None)
+        )
+
+    def _log_orientation(self, path: str, message: OrientationSample) -> None:
+        """A rotation and three 0.2-unit axis arrows (X red, Y green, Z blue)."""
+        rr = self.rr
+        self.stream.log(
+            path,
+            rr.Transform3D(quaternion=rr.Quaternion(xyzw=message.quaternion_xyzw)),
+        )
+        self.stream.log(
+            path + "/axes",
+            rr.Arrows3D(
+                origins=[[0, 0, 0]] * 3,
+                vectors=[[0.2, 0, 0], [0, 0.2, 0], [0, 0, 0.2]],
+                colors=[[255, 60, 60], [60, 255, 60], [60, 100, 255]],
+                labels=["X", "Y", "Z"],
+            ),
+        )
 
     def flush(self) -> None:
         """Flush the recording stream."""

@@ -3,7 +3,7 @@
 import unittest
 from dataclasses import replace
 
-from fusionlab.evaluation.vo_motion_diagnostics import (
+from fusionlab.evaluation.motion_checks import (
     AcceptedPose,
     predict_constant_velocity,
     spatial_distribution,

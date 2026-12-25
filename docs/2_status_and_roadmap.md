@@ -110,26 +110,20 @@ No estimator defaults were changed. Independent trajectory accuracy remains unva
 
 ## Next work
 
-**Unfinished (2026-10-24): code cleanup before per-track triangulation.** The user
-asked to finish cleaning before more algorithm work. Done and pushed (outputs
-byte-identical each step): typed `TrackFrame`/`FrameResult`, VO split into steps,
-policy registries, `cli/` package, `sensor_stream/inspection/`, tests in
-`unit/`/`integration/`/`support/`, `diagnose-map`, and splitting local BA,
-two-view motion, the feature tracker, VO diagnostics and the VO viewer replay.
-Group-1 typing pass done 2026-10-24: the six group-1 files plus new
-`vision/odometry/pnp.py` and `triangulation.py` pass mypy with
-`--disallow-untyped-defs` (project total 84 → 62 errors; 61 after group 2). Estimator state uses
-typed objects (anchor, keyframe, BA window frame, `PnpSnapshot`, triangulation
-counts), BA returns a `WindowAdjustment` and raises `DegenerateAnchorBaseline`.
-Group 2 done 2026-10-24: `evaluate_run` and `import_sequence` split into typed
-steps (`ReferenceTrajectory`, `Similarity`, `CameraModel`, camera-frame and
-ground-truth readers); the parity script gained a generated EuRoC sequence
-(`scripts/make_synthetic_euroc.py`) covering import → VO → evaluation.
-Validation: full suite (181 tests) and `scripts/output_parity.sh` (257 files,
-0 differ). Next actions, in order:
-1. Ask the user about group 3 (`sensor_stream/source._receive` 249 lines, viewer
-   `api.publish`/`rerun_backend.publish`, inspection plots, IMU baselines,
-   calibration fitting); it was deferred because acquisition needs a live phone.
+**Unfinished (2026-12-25): code cleanup before per-track triangulation.** The user
+asked to finish cleaning before more algorithm work. Done (each step proven
+byte-identical with `scripts/output_parity.sh`, 257 files): every function typed
+and mypy enforcing it; every public function documented; layers without cycles
+(`fusionlab/pipelines/`, checked by `tests/unit/test_import_layers.py`); one PnP
+acceptance rule (`pnp.passes_support_gates`); the VO estimator split into
+`LandmarkMap` and `LocalBundleWindow`; the motion diagnostics split into checks,
+replay and report; and the five longest functions split (receiver `_receive`,
+viewer `api.publish` and `rerun_backend.publish`, `integrate_position`,
+`export_capture`), each also compared old against new on the same inputs. The
+receiver was checked over local TCP only, not with a live phone. Next actions:
+1. Remaining functions over 40 lines (68, the longest 125): mostly plotting,
+   inspection summaries and CLI parsers (`sensor_stream/cli.main`,
+   `depth_analysis.analyze`, `capture._plot_non_depth`, `calibrate`).
 2. Then item 2 below: per-track triangulation as an opt-in landmark variant.
 3. Decide whether to change the trajectory rotation metric: it inherits a
    position-fitted alignment rotation that is weakly constrained on straight

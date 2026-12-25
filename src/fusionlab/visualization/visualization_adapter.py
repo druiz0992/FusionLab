@@ -24,142 +24,190 @@ if TYPE_CHECKING:
     from fusionlab.inertial.orientation import OrientationEstimate
 
 
+# GPS fields shown as diagnostic channels, with their units.
+GPS_CHANNELS = (
+    ("latitude", "degrees"),
+    ("longitude", "degrees"),
+    ("altitude", "m; datum unverified"),
+    ("status", "code"),
+)
+
+
 def export_capture(
     capture: Path,
     viewer: ViewerClient,
     *,
     depth_metres_per_unit: float | None = None,
 ) -> int:
-    """Publish every recorded sensor event of `capture`; the number published."""
-    run = viewer.register_run(
-        RunSpec("capture", f"FusionLab recording: {capture.name}")
-    )
-    origin = None
-    frames = set()
-    last = {}
+    """Publish every recorded sensor event of `capture`; the number published.
+
+    Event metadata is streamed and one asset is read at a time: the display path
+    never loads a capture's decoded images or runs sensor-specific analysis.
+    """
+    exporter = _CaptureExporter(capture, viewer, depth_metres_per_unit)
     count = 0
-    # Stream event metadata and read one asset at a time. Do not load a capture's
-    # decoded images or run sensor-specific analysis on the display path.
     with (capture / "events.jsonl").open() as file:
         for line in file:
-            event = json.loads(line)
-            kind = event["type"]
-            if kind == "StreamStarted":
-                continue
-            if kind == "SourceDiscontinuity":
-                if origin is not None:
-                    stamp = SampleTime(
-                        event["session_id"], "receive", last.get(event["session_id"], 0)
-                    )
-                    viewer.publish(
-                        run,
-                        SegmentBoundary(
-                            entity_id="events", time=stamp, reason=event["reason"]
-                        ),
-                    )
-                continue
-            if "received_monotonic_ns" not in event:
-                continue
-            if origin is None:
-                origin = event["received_monotonic_ns"]
-            # Use laptop receive time for shared playback across phone reconnects;
-            # source timestamps are published separately as diagnostics.
-            stamp = SampleTime(
-                event["session_id"], "receive", event["received_monotonic_ns"] - origin
-            )
-            last[event["session_id"]] = stamp.ticks_ns
-
-            def scalar(name: str, value: float | None, unit: str) -> None:
-                """Publish one finite scalar channel; skip missing values."""
-                if value is not None and isfinite(value):
-                    viewer.publish(
-                        run,
-                        ScalarSample(
-                            entity_id=name, time=stamp, value=value, units=unit
-                        ),
-                    )
-
-            scalar(
-                f"diagnostics/source_time/{kind}",
-                event["source_time_ns"] / 1e9,
-                "source seconds; epoch unverified",
-            )
-            if kind == "ImuSample":
-                for field, unit in (
-                    ("acceleration", "g (app label)"),
-                    ("angular_velocity", "rad/s (app label)"),
-                ):
-                    for axis, value in zip("xyz", event[field]):
-                        scalar(f"signals/{field}/{axis}", value, unit)
-                q = event.get("orientation")
-                if q is not None:
-                    norm = sqrt(sum(v * v for v in q))
-                    if norm == 0:
-                        continue
-                    frame = f"reference_{event['session_id']}"
-                    if frame not in frames:
-                        viewer.register_frame(
-                            run,
-                            FrameSpec(
-                                frame,
-                                "Device reference axes unverified; orientation only; each session separate",
-                            ),
-                        )
-                        frames.add(frame)
-                    viewer.publish(
-                        run,
-                        OrientationSample(
-                            entity_id="orientation/phone",
-                            time=stamp,
-                            frame_id=frame,
-                            quaternion_xyzw=tuple(v / norm for v in q),
-                            role="reference",
-                        ),
-                    )
-            elif kind in ("CameraSample", "DepthSample"):
-                path = (capture / event["image_path"]).resolve()
-                if not path.is_relative_to(capture.resolve()):
-                    raise ValueError("Asset path escapes capture")
-                data = path.read_bytes()
-                if (
-                    len(data) != event["image_size_bytes"]
-                    or sha256(data).hexdigest() != event["image_sha256"]
-                ):
-                    raise ValueError("Asset integrity failure")
-                common = dict(
-                    time=stamp, width=event["width"], height=event["height"], data=data
-                )
-                if kind == "CameraSample":
-                    encoding = event["encoding"].lower()
-                    if encoding not in ("jpeg", "jpg", "image/jpeg"):
-                        raise ValueError(f"Unsupported image encoding {encoding}")
-                    viewer.publish(
-                        run,
-                        ImageSample(
-                            entity_id="rgb/frame", encoding="image/jpeg", **common
-                        ),
-                    )
-                else:
-                    viewer.publish(
-                        run,
-                        DepthSample(
-                            entity_id="depth/frame",
-                            encoding=event["encoding"],
-                            byte_order="little",
-                            metres_per_unit=depth_metres_per_unit,
-                            **common,
-                        ),
-                    )
-            elif kind == "GpsSample":
-                for key, unit in (
-                    ("latitude", "degrees"),
-                    ("longitude", "degrees"),
-                    ("altitude", "m; datum unverified"),
-                    ("status", "code"),
-                ):
-                    scalar(f"diagnostics/gps/{key}", event.get(key), unit)
-            count += 1
+            count += exporter.publish(json.loads(line))
     return count
+
+
+class _CaptureExporter:
+    """Turns recorded capture events into viewer messages on one run.
+
+    Playback uses laptop receive time, relative to the first event, so phone
+    reconnects share one timeline; source timestamps are published separately
+    as diagnostics.
+    """
+
+    def __init__(
+        self, capture: Path, viewer: ViewerClient, depth_metres_per_unit: float | None
+    ) -> None:
+        self.capture = capture
+        self.viewer = viewer
+        self.depth_metres_per_unit = depth_metres_per_unit
+        self.run = viewer.register_run(
+            RunSpec("capture", f"FusionLab recording: {capture.name}")
+        )
+        self.origin: int | None = None  # receive time of the first sensor event
+        self.frames: set[str] = set()  # declared orientation frames
+        self.last: dict[str, int] = {}  # latest playback time per session
+
+    def publish(self, event: dict[str, Any]) -> bool:
+        """Publish one event; True when it counts as a sensor event."""
+        kind = event["type"]
+        if kind == "StreamStarted":
+            return False
+        if kind == "SourceDiscontinuity":
+            self._boundary(event)
+            return False
+        if "received_monotonic_ns" not in event:
+            return False
+        stamp = self._stamp(event)
+        self._scalar(
+            f"diagnostics/source_time/{kind}",
+            event["source_time_ns"] / 1e9,
+            "source seconds; epoch unverified",
+            stamp,
+        )
+        if kind == "ImuSample":
+            return self._imu(event, stamp)
+        if kind in ("CameraSample", "DepthSample"):
+            self._image(event, stamp)
+        elif kind == "GpsSample":
+            for key, unit in GPS_CHANNELS:
+                self._scalar(f"diagnostics/gps/{key}", event.get(key), unit, stamp)
+        return True
+
+    def _stamp(self, event: dict[str, Any]) -> SampleTime:
+        """Playback time of a sensor event (see class docs)."""
+        if self.origin is None:
+            self.origin = event["received_monotonic_ns"]
+        stamp = SampleTime(
+            event["session_id"], "receive", event["received_monotonic_ns"] - self.origin
+        )
+        self.last[event["session_id"]] = stamp.ticks_ns
+        return stamp
+
+    def _boundary(self, event: dict[str, Any]) -> None:
+        """Mark a source discontinuity at the session's latest playback time."""
+        if self.origin is None:
+            return
+        session = event["session_id"]
+        stamp = SampleTime(session, "receive", self.last.get(session, 0))
+        self.viewer.publish(
+            self.run,
+            SegmentBoundary(entity_id="events", time=stamp, reason=event["reason"]),
+        )
+
+    def _scalar(
+        self, name: str, value: float | None, unit: str, stamp: SampleTime
+    ) -> None:
+        """Publish one finite scalar channel; skip missing values."""
+        if value is not None and isfinite(value):
+            self.viewer.publish(
+                self.run,
+                ScalarSample(entity_id=name, time=stamp, value=value, units=unit),
+            )
+
+    def _imu(self, event: dict[str, Any], stamp: SampleTime) -> bool:
+        """Acceleration and rate channels, and the phone's orientation.
+
+        False (not counted) for an all-zero orientation quaternion.
+        """
+        for field, unit in (
+            ("acceleration", "g (app label)"),
+            ("angular_velocity", "rad/s (app label)"),
+        ):
+            for axis, value in zip("xyz", event[field]):
+                self._scalar(f"signals/{field}/{axis}", value, unit, stamp)
+        q = event.get("orientation")
+        if q is None:
+            return True
+        norm = sqrt(sum(v * v for v in q))
+        if norm == 0:
+            return False
+        frame = f"reference_{event['session_id']}"
+        if frame not in self.frames:
+            self.viewer.register_frame(
+                self.run,
+                FrameSpec(
+                    frame,
+                    "Device reference axes unverified; orientation only; each session separate",
+                ),
+            )
+            self.frames.add(frame)
+        self.viewer.publish(
+            self.run,
+            OrientationSample(
+                entity_id="orientation/phone",
+                time=stamp,
+                frame_id=frame,
+                quaternion_xyzw=tuple(v / norm for v in q),
+                role="reference",
+            ),
+        )
+        return True
+
+    def _image(self, event: dict[str, Any], stamp: SampleTime) -> None:
+        """A camera (JPEG) or depth frame, after checking its file's size and hash."""
+        data = self._verified_asset(event)
+        common = dict(
+            time=stamp, width=event["width"], height=event["height"], data=data
+        )
+        if event["type"] == "CameraSample":
+            encoding = event["encoding"].lower()
+            if encoding not in ("jpeg", "jpg", "image/jpeg"):
+                raise ValueError(f"Unsupported image encoding {encoding}")
+            self.viewer.publish(
+                self.run,
+                ImageSample(entity_id="rgb/frame", encoding="image/jpeg", **common),
+            )
+            return
+        self.viewer.publish(
+            self.run,
+            DepthSample(
+                entity_id="depth/frame",
+                encoding=event["encoding"],
+                byte_order="little",
+                metres_per_unit=self.depth_metres_per_unit,
+                **common,
+            ),
+        )
+
+    def _verified_asset(self, event: dict[str, Any]) -> bytes:
+        """The asset's bytes; ValueError if it lies outside the capture or its
+        size or SHA-256 differs from the recorded ones."""
+        path = (self.capture / event["image_path"]).resolve()
+        if not path.is_relative_to(self.capture.resolve()):
+            raise ValueError("Asset path escapes capture")
+        data = path.read_bytes()
+        if (
+            len(data) != event["image_size_bytes"]
+            or sha256(data).hexdigest() != event["image_sha256"]
+        ):
+            raise ValueError("Asset integrity failure")
+        return data
 
 
 def export_orientation(
