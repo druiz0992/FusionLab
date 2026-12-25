@@ -56,7 +56,9 @@ Independent IMU experiments and gyro diagnostic plots do not constitute fusion.
 CLI defaults remain baseline pose acceptance, baseline keyframe policy, baseline
 landmark policy, BA disabled, stride five and seed zero. The inspected run uses
 `landmark_policy=refinement` with BA enabled. It is an experiment to inspect,
-not a new default or a production recommendation.
+not a new default or a production recommendation. For new experiments use
+`landmark_policy=first-view` at stride one
+([evidence](3_experiment_results.md#triangulating-from-each-tracks-first-view)).
 
 Source-space residual summaries can precede BA; selected-window BA costs and
 common-map post-BA diagnostics are different quantities. They must not be compared
@@ -157,9 +159,11 @@ experiment results.
    usable parallax goes unused. Per-track triangulation was added on 2026-12-25
    as `--landmark-policy first-view` and roughly halves the remaining losses at
    full rate ([results](3_experiment_results.md#triangulating-from-each-tracks-first-view)).
-   Next action: validate it on walks not used to choose it
-   (`scripts/process_inbox.py` scores every new one). The largest remaining error
-   is fast turns, where the gyro is far better than VO. Candidates after that:
+   It also lost tracking least on one unseen, hard walk (2026-12-25), so it is the
+   recommended experimental setting at stride one. Before making it a default,
+   test it on a normally lit unseen walk (`scripts/process_inbox.py` scores every
+   new one). The largest remaining error is fast turns, where the gyro is far
+   better than VO. Candidates after that:
    bootstrap hysteresis for single-frame
    segments in hard windows, and culling/re-refining drifting older landmarks.
    `parallax` keyframes stay a candidate until EuRoC shows accuracy.

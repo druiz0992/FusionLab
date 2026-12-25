@@ -189,8 +189,28 @@ of about 60°/s (10–11.5 s) puts VO up to 20° off over 0.5 s, while ARKit and
 integrated phone gyro agree within 0.6°. Over the whole walk VO's median
 difference from the gyro is 0.95° (0.24° on Stray 1). This is a diagnostic comparison, not sensor fusion.
 
-**Retained as the best candidate; not a default.** All four walks are development
-data: the choice was made on them, so it needs a walk not used here. ARKit is a
+**Unseen walk (Stray 3, 2026-12-25).** A 43 s walk through a home at night,
+recorded after the choice was made: plain doors, near-darkness, a sudden bright
+room and turns up to 110°/s. Same procedure, median losses (lowest–highest):
+
+| Stride | baseline | `refinement` | `refinement` + `parallax` keyframes | **`first-view`** |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 59 (58–59) | 37 (37–39) | 29 (29–32) | **21** (21–21) |
+| 5 | 40 (36–42) | 20 (19–22) | 23 (21–28) | **18** (17–19) |
+
+- `first-view` again lost tracking least, clearly at full rate and narrowly at
+  stride five. At full rate the shifted starts gave almost identical runs, so
+  they count as one result, not five.
+- It tracked 87 % of frames at full rate; the longest segment was 9.3 s. Of its 21
+  losses, 18 had too few landmarks left (16) or too few that fit (2), which
+  better triangulation cannot fix.
+- ARKit is not a reliable reference here: near 5 s and 13 s it differs from the
+  integrated gyro by up to 41° over 0.5 s while VO stays within about 3°. Where
+  ARKit and the gyro agree, VO's worst errors are 14–20° over 0.5 s (32–38 s).
+
+**Recommended experimental setting: `--landmark-policy first-view --stride 1`.**
+It is not a CLI default: the four walks above are development data, and Stray 3 is
+a single hard walk. A normally lit unseen walk is still needed. ARKit is a
 reference, not ground truth. `--seed` did not change any result in these runs
 (poses were identical for seeds 0–2), so repeating seeds does not measure
 variation; shifting the start frame does.
