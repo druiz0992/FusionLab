@@ -56,6 +56,7 @@ Rerun is the visualization backend. CLI orchestration lives in each package.
 Component details: [4. Sensors and acquisition](4_sensors_and_acquisition.md),
 [5. Camera and visual odometry](5_camera_and_visual_odometry.md),
 [6. Viewer](6_viewer.md), [7. Benchmarking](7_benchmarking.md).
+Package internals: [sensor_stream](../src/sensor_stream/README.md).
 
 ## FusionLab source hierarchy
 

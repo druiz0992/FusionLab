@@ -2,7 +2,7 @@
 
 Updated 2026-10-24. Benchmarks distinguish estimator problems from phone
 calibration/capture uncertainty. Commands are in the
-[README](../README.md#benchmark-against-ground-truth-euroc); results belong in
+[README](../README.md#score-against-real-ground-truth-euroc); results belong in
 [3. Experiment results](3_experiment_results.md).
 
 ## EuRoC monocular benchmark

@@ -1,13 +1,420 @@
 # FusionLab
 
-A Python 3.12 laboratory for learning and comparing localization algorithms from
-recorded iPhone SensorStream data (IMU, GPS, RGB and rear depth). No ROS2 needed.
+A Python 3.12 laboratory for learning and comparing localization algorithms on
+recordings from an iPhone running the SensorStream app (IMU, GPS, RGB camera and
+rear depth). No ROS2 needed.
 
 **Current milestone:** experimental camera-only monocular visual odometry. It still
-loses tracking and does not reconstruct a walk continuously; see
+loses tracking and does not yet reconstruct a walk continuously; see
 [status](docs/2_status_and_roadmap.md).
 
-| Read next | Contents |
+This file explains how to install and run everything. Design, results and plans
+are in the [numbered documents](#documentation-map).
+
+## How the pieces fit together
+
+```text
+ iPhone ──► sensor-stream listen --record ──► capture folder
+                                               (camera/, depth/, events.jsonl, metadata.json)
+                                                    │
+     checkerboard capture ──► calibrate-camera ──► calibration.json
+                                                    │
+                    capture ──► track-features ──► tracks.jsonl   (2-D feature tracks)
+                                                    │
+        tracks + calibration ──► visual-odometry ──► poses.jsonl   (camera trajectory)
+                                                    │
+               ┌────────────────────────────────────┼─────────────────────────┐
+           diagnose-vo                         diagnose-map          evaluate-trajectory
+     (motion checks vs. gyro)          (why the map ran out)      (score vs. ground truth)
+```
+
+Three programs are installed:
+
+| Program | Role |
+| --- | --- |
+| `sensor-stream` | Receive, record and inspect phone data |
+| `fusionlab` | Processing and algorithms: calibration, tracking, VO, IMU baselines, evaluation |
+| `fusion-viewer` | Open portable viewer logs in Rerun |
+
+### Terms used below
+
+| Term | Meaning |
+| --- | --- |
+| Monocular VO | Visual odometry: estimating camera motion from one camera's images. Scale is unknown, so units are arbitrary. |
+| Feature track | One image point followed across consecutive frames. |
+| Keyframe | A frame kept as a reference for building the map. |
+| Landmark | A 3-D point triangulated from two or more views of a track. |
+| PnP | Perspective-n-Point: camera pose from known 3-D landmarks and their 2-D image positions. |
+| Bundle adjustment (BA) | Joint refinement of recent poses and landmarks to reduce reprojection error. |
+| Tracking loss / segment | When VO can no longer estimate a pose it restarts; each run between restarts is a segment with its own scale. |
+| EuRoC | Public drone dataset with ground truth, used for scoring. |
+| ORB-SLAM3 | External reference SLAM system, run for comparison only. |
+| `.rrd` / `.fvl` | Rerun recording file / FusionLab portable viewer log. |
+
+## Install
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e ".[dev,odometry,viewer,plot,live,benchmark]"
+```
+
+That installs everything. To install less, start from the base `-e .` (enough for
+capture) and add extras:
+
+| Extra | Adds | Needed for |
+| --- | --- | --- |
+| `tracking`, `calibration` | OpenCV, NumPy | Feature tracking, camera calibration |
+| `odometry` | OpenCV, NumPy, SciPy | VO, landmark refinement, bundle adjustment |
+| `benchmark` | PyYAML, NumPy, SciPy, OpenCV, Matplotlib | EuRoC import and evaluation |
+| `plot` | Matplotlib | `--plot` outputs |
+| `viewer` | Rerun SDK 0.39.0 | `--viewer`, `--rrd`, `fusion-viewer open` |
+| `live` | Pillow | Live camera preview (Linux also needs `python3-tk`) |
+| `dev` | black, mypy | Formatting and type checking |
+
+Run all commands from the project root with `.venv` active. Every command supports
+`--help`.
+
+## Try it in one minute (no phone, no downloads)
+
+Recordings are not in the Git repository, so a fresh clone has no data. This
+generates a small synthetic EuRoC-format sequence with exact ground truth and runs
+the full pipeline on it:
+
+```bash
+DEMO=data/benchmarks/synthetic_demo
+python scripts/make_synthetic_euroc.py "$DEMO/source"
+fusionlab import-euroc "$DEMO/source" --output-dir "$DEMO/capture"
+fusionlab track-features "$DEMO/capture" --display-rotation 0 \
+  --output-dir "$DEMO/capture/analysis/current/tracks"
+fusionlab visual-odometry --tracks "$DEMO/capture/analysis/current/tracks/tracks.jsonl" \
+  --calibration "$DEMO/capture/calibration.json" --stride 1 --seed 0 \
+  --output-dir "$DEMO/capture/analysis/runs/baseline"
+fusionlab evaluate-trajectory "$DEMO/capture/analysis/runs/baseline" \
+  --groundtruth "$DEMO/capture/groundtruth.json" \
+  --output-dir "$DEMO/capture/analysis/comparisons/baseline"
+```
+
+Open `$DEMO/capture/analysis/comparisons/baseline/report.md` and `trajectory.svg`.
+The output folders must not already exist; delete `$DEMO` to run it again. The scene
+is simple dots on gray, so the score shows that the pipeline runs, not real-world
+accuracy.
+
+## Workflow with your own phone recording
+
+Each step writes into a **new** output folder. Put experiments under the capture's
+`analysis/runs/<name>/`, not `/tmp`, and never reuse a folder (see
+[data layout](docs/1_project_overview.md#data-layout)). The examples use these
+variables; set them to your own paths:
+
+```bash
+CAPTURE=data/sessions/new_experiment/<recorded-folder>
+CALIBRATION=data/sessions/my_calibration/<recorded-folder>/calibration/calibration.json
+```
+
+On the original development machine, the selected inputs are listed in the
+[data index](data/README.md). A calibration must match the camera, zoom and
+processing, not just the resolution.
+
+### 1. Record
+
+```bash
+# Wi-Fi: phone and laptop on the same network; the app sends to the laptop's LAN IP, port 5678.
+sensor-stream listen --record --output-dir data/sessions/new_experiment
+# USB, with a live camera preview:
+sensor-stream listen --transport usb --live --record --output-dir data/sessions/new_experiment
+```
+
+Turn on the sensors you want in the app. Press Ctrl+C to stop; the listener drains
+and saves the remaining samples. Each recording becomes a new timestamped folder
+inside `--output-dir`. USB needs usbmuxd, a data-capable cable, an unlocked phone
+and trust/pairing when requested. For which transport held up at high rates, see
+[acquisition limits](docs/4_sensors_and_acquisition.md#what-is-excluded).
+
+### 2. Check what was recorded
+
+```bash
+sensor-stream inspect "$CAPTURE" --plot      # summary, plus analysis.png in the capture
+fusionlab visualize "$CAPTURE"               # browse camera, depth and IMU in Rerun
+```
+
+### 3. Calibrate the camera (once per camera setup)
+
+```bash
+fusionlab calibration-target                 # printable checkerboard in docs/calibration_target/
+fusionlab calibrate-camera CHECKERBOARD_CAPTURE --square-mm 25
+fusionlab validate-calibration SECOND_CHECKERBOARD_CAPTURE CHECKERBOARD_CAPTURE/calibration/calibration.json \
+  --output-dir NEW_VALIDATION_FOLDER
+```
+
+Record the checkerboard with step 1 first. Measure the printed squares yourself and
+pass that size. `calibrate-camera` writes `calibration.json` and corner images to
+`CHECKERBOARD_CAPTURE/calibration/`. `validate-calibration` scores that fit on a
+**separate** capture. Full procedure:
+[camera calibration](docs/5_camera_and_visual_odometry.md#camera-calibration).
+
+### 4. Track features
+
+```bash
+fusionlab track-features "$CAPTURE" --output-dir "$CAPTURE/analysis/runs/tracks" \
+  --display-rotation 90 --rrd "$CAPTURE/analysis/runs/tracks/replay.rrd"
+TRACKS="$CAPTURE/analysis/runs/tracks/tracks.jsonl"
+```
+
+Writes `tracks.jsonl`, `summary.json` and overlay images. `--display-rotation`
+only rotates overlays for viewing; tracking coordinates are unchanged.
+
+### 5. Run visual odometry
+
+```bash
+OUTPUT="$CAPTURE/analysis/runs/vo_refinement_ba"
+fusionlab visual-odometry --tracks "$TRACKS" --calibration "$CALIBRATION" \
+  --landmark-policy refinement --bundle-adjustment --seed 0 \
+  --output-dir "$OUTPUT" --rrd "$OUTPUT/replay.rrd"
+python -m rerun "$OUTPUT/replay.rrd"
+```
+
+Writes `poses.jsonl`, `summary.json`, `failures.md` (each tracking loss) and
+`geometry_audit.md`. The replay shows camera overlays, a segment-local XZ path and
+tracking diagnostics. Units are **arbitrary**, not metres, and the path clears at
+each tracking loss.
+
+This example uses the experimental configuration that was inspected most, not the
+CLI defaults. Before choosing variants, read
+[defaults and the inspected run](docs/2_status_and_roadmap.md#defaults-and-recommended-inspected-run)
+and [experiment results](docs/3_experiment_results.md).
+
+### 6. Find out why it failed
+
+```bash
+fusionlab diagnose-vo "$OUTPUT" --capture "$CAPTURE" \
+  --output-dir "$CAPTURE/analysis/runs/motion_checks"
+fusionlab diagnose-map "$OUTPUT" --output-dir "$CAPTURE/analysis/runs/map_checks"
+```
+
+- `diagnose-vo` re-runs the saved configuration, checks that it reproduces, then
+  compares each pose with a constant-velocity prediction and with the gyro. It
+  writes a ranked browser report, `index.html`. With BA it can take minutes.
+- `diagnose-map` reads the saved run without re-running it. For each tracking loss
+  it reports visible tracks versus mapped landmarks, triangulation outcomes, the
+  age of the reference keyframe and the parallax available to each track.
+
+## Other tools
+
+### Score against real ground truth (EuRoC)
+
+Download a sequence (e.g. `MH_01_easy`, ASL format) as described in
+[benchmarking](docs/7_benchmarking.md#euroc-monocular-benchmark), then run the same
+commands as in [Try it in one minute](#try-it-in-one-minute-no-phone-no-downloads)
+with `SOURCE=data/benchmarks/euroc/source/MH_01_easy` and
+`CAPTURE=data/benchmarks/euroc/MH_01_easy`. Use `--stride 1` on EuRoC. How to read
+the report: [benchmarking](docs/7_benchmarking.md). The external ORB-SLAM3 driver:
+[benchmarks/orbslam3](benchmarks/orbslam3/README.md).
+
+### IMU baselines
+
+These are separate baselines, not sensor fusion, and they do not feed VO.
+
+```bash
+fusionlab orientation "$CAPTURE" --viewer                      # gyro integration vs phone orientation
+fusionlab dead-reckoning "$CAPTURE" --acceleration-unit g --viewer --route "$CAPTURE/route.json"
+fusionlab replay "$CAPTURE" --speed 1 --acceleration-unit g    # IMU samples as JSON lines
+```
+
+### Two-frame geometry checks
+
+```bash
+fusionlab two-view "$CAPTURE" --tracks "$TRACKS" --frame-a 1000 --frame-b 1010 \
+  --output-dir "$CAPTURE/analysis/runs/two_view"
+fusionlab camera-motion --tracks "$TRACKS" --calibration "$CALIBRATION" \
+  --frame-a 1000 --frame-b 1010 --output-dir "$CAPTURE/analysis/runs/motion"
+```
+
+`two-view` is uncalibrated geometry between two frames. `camera-motion` gives the
+calibrated rotation and translation direction between them.
+
+### Capture diagnostics
+
+```bash
+sensor-stream replay-camera "$CAPTURE"       # browser replay: source vs receive timing
+sensor-stream analyze-depth "$CAPTURE" --plot
+```
+
+### Viewer examples
+
+```bash
+python examples/viewer_producer.py               # writes demo.fvl
+fusion-viewer open demo.fvl
+python examples/localization_demo.py --output localization-demo.fvl
+fusion-viewer open localization-demo.fvl --rrd localization-demo.rrd
+```
+
+These are synthetic rendering demos, not algorithms. See [viewer](docs/6_viewer.md).
+
+## Command reference
+
+Defaults are shown in brackets. `--viewer` opens Rerun, `--rrd PATH` writes a Rerun
+file without a GUI, and `--export-log DIR` writes a portable viewer log instead.
+
+### `sensor-stream`
+
+**`listen`**: receive and optionally record.
+- `--transport {wifi,usb}` [wifi]
+- Wi-Fi: `--host` [0.0.0.0], `--port` [5678]
+- USB: `--usb-port` (port on the phone) [2345], `--usb-udid` (pick one of several phones)
+- `--record`, `--output-dir` [data/sessions; needs `--record`]
+- `--duration SECONDS`: stop after this time; the timer starts when the listener
+  starts, including the wait for a connection [unlimited]
+- `--live`: camera preview window; `--display-rotation {0,90,180,270}` rotates the
+  preview only
+- `--queue-capacity` [4096], `--overflow-policy {raise,drop_oldest}` [raise]
+- `--print-samples`
+
+**`inspect CAPTURE`**: summarize a capture. `--plot` (saves `analysis.png` in the
+capture), `--plot-output PATH` (implies `--plot`).
+
+**`replay-camera CAPTURE`**: browser replay of source vs receive timing.
+`--output HTML` [CAPTURE/camera_replay.html].
+
+**`analyze-depth CAPTURE`**: depth validity and timestamp-paired RGB edges.
+`--output-dir`, `--tolerance-ms` [20], `--camera-stream` (when there are several),
+`--edge-threshold` (raw depth units) [100], `--plot`.
+
+### `fusionlab`: captures and IMU
+
+**`visualize CAPTURE`**: `--rrd`, `--export-log`, `--depth-metres-per-unit`
+(explicit depth scale, e.g. `0.001` for the tested rear depth).
+
+**`orientation CAPTURE`**: `--max-gap SECONDS` (restart integration across larger
+gaps) [0.1], `--inverse-reference` (treat the phone quaternion as world-to-body),
+`--plot`, `--plot-output`, `--output JSONL`, `--viewer`, `--rrd`, `--export-log`.
+
+**`dead-reckoning CAPTURE`**: `--acceleration-unit {g,m/s2}` (required),
+`--bias-interval START END` (a stationary interval you have checked, in seconds
+from the first sample), `--stationary START END` (repeatable; resets velocity),
+`--max-gap` [0.1], `--route route.json` (shown separately, not aligned), `--plot`,
+`--plot-output`, `--output`, `--summary-output`, `--viewer`, `--rrd`, `--export-log`.
+
+**`replay CAPTURE`**: `--speed` (0 immediate, 1 recorded timing, 2 twice as fast)
+[0], `--acceleration-unit {g,m/s2}` (also output SI samples).
+
+### `fusionlab`: calibration
+
+**`calibration-target`**: `--output-dir` [docs/calibration_target].
+
+**`calibrate-camera CAPTURE`**: `--square-mm` (required; measured printed square),
+`--columns`/`--rows` (inner corners, not squares) [9×6], `--stride` [15],
+`--max-views` [40], `--camera-stream`, `--output-dir` [CAPTURE/calibration].
+
+**`validate-calibration CAPTURE CALIBRATION_JSON`**: `--output-dir` (required, new),
+`--stride` [60], `--max-views` [40], `--image-list` (a previous `detections.json`
+whose `accepted_images` replace stride sampling).
+
+### `fusionlab`: tracking and VO
+
+**`track-features CAPTURE`**: `--output-dir` (required), `--max-width` [640],
+`--max-features` [400], `--max-frames` (for quick tests), `--camera-stream`,
+`--display-rotation {0,90,180,270}` (overlays only), `--viewer`, `--rrd`.
+
+**`two-view CAPTURE`**: `--tracks`, `--output-dir` (required), `--frame-a` [0],
+`--frame-b` [10], `--display-rotation`.
+
+**`camera-motion`**: `--tracks`, `--calibration`, `--output-dir` (required),
+`--frame-a` [1000], `--frame-b` [1010].
+
+**`visual-odometry`**: `--tracks`, `--calibration`, `--output-dir` (required), plus:
+
+| Option | Values [default] |
+| --- | --- |
+| `--pose-acceptance` | [`baseline`], `refined` |
+| `--keyframe-policy` | [`baseline`], `parallax` |
+| `--landmark-policy` | [`baseline`], `validation`, `refinement`, `multiview` |
+| `--bundle-adjustment` | off unless given |
+| `--stride` | [5] (use 1 on EuRoC) |
+| `--seed` | [0] |
+| `--max-frames`, `--viewer`, `--rrd` | quick tests and visualization |
+
+### `fusionlab`: diagnostics and evaluation
+
+**`diagnose-vo RUN_DIR`**: `--capture`, `--output-dir` (required),
+`--imu-offset-ms` (shift camera timestamps when looking up IMU samples),
+`--camera-from-imu FILE` (JSON 3×3 rotation; without it only rotation magnitudes
+are compared).
+
+**`diagnose-map RUN_DIR`**: `--output-dir` (required), `--tracks`/`--calibration`
+(override the paths saved in the run; older runs saved historical paths),
+`--reference-states` (ORB-SLAM3 `states.csv`, to report its state at each loss).
+
+**`import-euroc SOURCE`**: `--output-dir` (required). `SOURCE` is an extracted ASL
+sequence or its `mav0/` folder.
+
+**`evaluate-trajectory RUN_DIR`**: `--groundtruth`, `--output-dir` (required),
+`--max-gap-ms` (largest ground-truth gap to interpolate) [50].
+
+### `fusion-viewer`
+
+**`open LOG`**: open a portable log in Rerun; `--rrd PATH` exports instead.
+
+## Development
+
+### Tests
+
+```bash
+PYTHONPATH=src python -m unittest discover -s tests -v                    # full suite
+PYTHONPATH=src python -m unittest discover -s tests/unit -t tests         # unit only (fast)
+PYTHONPATH=src python -m unittest discover -s tests/integration -t tests  # integration only
+PYTHONPATH=src python -m unittest discover -s tests -p test_policies.py   # one file
+```
+
+- `tests/unit/` mirrors the source tree (`sensor_stream`, `fusionlab`,
+  `fusion_viewer`, `benchmarks`).
+- `tests/integration/` covers end-to-end capture, pipelines and viewer exports.
+- Shared fixtures are in `tests/support/`.
+
+Tests that need a missing optional extra are skipped, so install all extras before
+validating algorithms. Passing tests check behavior on synthetic fixtures; they do
+not establish real-world localization accuracy.
+
+### Formatting and type checking
+
+```bash
+python -m black --workers 1 src tests examples benchmarks   # generated Protobuf is excluded
+python -m mypy src/fusionlab/vision/rays.py                 # check the modules you change
+```
+
+mypy is configured in `pyproject.toml`; OpenCV, SciPy and Rerun are treated as
+untyped. The project is not yet mypy-clean as a whole (progress is in the
+[status note](docs/2_status_and_roadmap.md#next-work)). Fully annotated modules
+should also pass with `--disallow-untyped-defs`. These are the VO estimator, `pnp`,
+`triangulation`, local BA, calibrated motion, feature tracking, VO motion
+diagnostics, the VO replay, ground-truth evaluation and the EuRoC importer. Array
+annotations use `fusionlab._typing` aliases imported under `TYPE_CHECKING`, so
+NumPy stays optional at runtime.
+
+### Refactor output parity
+
+```bash
+scripts/output_parity.sh REFERENCE_SRC CANDIDATE_SRC WORK_DIR
+```
+
+For refactors that should not change behavior. It runs the walking-capture
+commands (tracking, VO policy variants, two-view, camera-motion, diagnose-vo) and
+the synthetic EuRoC pipeline with both source trees, then compares every output
+byte for byte. Make `REFERENCE_SRC` from a `git worktree add --detach` checkout of
+the previous commit. It needs the local walking capture.
+
+### Data layout audit
+
+```bash
+python3 scripts/restore_data_layout.py --check
+```
+
+Checks that the recorded data consolidation is intact. `--restore` reverses those
+moves; do not use it just to validate. Read the [data index](data/README.md) first.
+
+## Documentation map
+
+| Document | Contents |
 | --- | --- |
 | [AGENTS.md](AGENTS.md) | Working rules for every development session |
 | [docs/1_project_overview.md](docs/1_project_overview.md) | Purpose, packages, source map, data layout |
@@ -18,262 +425,3 @@ loses tracking and does not reconstruct a walk continuously; see
 | [docs/6_viewer.md](docs/6_viewer.md) | Standalone viewer API |
 | [docs/7_benchmarking.md](docs/7_benchmarking.md) | EuRoC and ORB-SLAM3 comparisons, evaluation conventions |
 | [data/README.md](data/README.md) | Active captures, selected results, archive |
-
-## Install
-
-```bash
-python3.12 -m venv .venv
-source .venv/bin/activate
-python -m pip install -e ".[dev,odometry,viewer,plot,live,benchmark]"
-```
-
-Install only what you need: the base `-e .` is enough for capture.
-
-| Extra | Adds | Needed for |
-| --- | --- | --- |
-| `tracking`, `calibration` | OpenCV, NumPy | Feature tracking, camera calibration |
-| `odometry` | OpenCV, NumPy, SciPy | VO, landmark refinement, bundle adjustment |
-| `benchmark` | PyYAML, NumPy, SciPy, OpenCV, Matplotlib | EuRoC import and evaluation |
-| `plot` | Matplotlib | `--plot` outputs |
-| `viewer` | Rerun SDK 0.39.0 | `--viewer`, `--rrd`, `fusion-viewer open` |
-| `live` | Pillow | Live camera preview (Linux also needs `python3-tk`) |
-| `dev` | black | Formatting |
-
-USB capture needs usbmuxd, a data-capable cable, an unlocked phone and trust/pairing
-when requested.
-
-## Quick start: view the current result
-
-```bash
-WALK=data/sessions/walking/20261017T183215.982977Z-45b7f9c2
-python -m rerun "$WALK/analysis/current/local_ba/replay.rrd"
-```
-
-The replay shows camera overlays, a segment-local XZ path and tracking diagnostics.
-Units are **arbitrary**, not metres; paths clear on each tracking loss. The ranked
-[motion diagnostic report](data/sessions/walking/20261017T183215.982977Z-45b7f9c2/analysis/current/diagnostics/index.html)
-opens in a browser.
-
-## Running the programs
-
-Run from the project root with `.venv` active. Every command supports `--help`.
-**Output directories for new experiments must be new**; put them under the
-capture's `analysis/runs/<name>/`, not `/tmp`. Shared variables used below:
-
-```bash
-WALK=data/sessions/walking/20261017T183215.982977Z-45b7f9c2
-CURRENT="$WALK/analysis/current"
-TRACKS="$CURRENT/tracks/tracks.jsonl"
-CALIBRATION=data/sessions/rgb_calibration/20261018T071611.049465Z-3cb5f83c/calibration/calibration.json
-```
-
-These are selected development inputs, not generic defaults. A calibration must
-match the camera, zoom and processing, not just the resolution.
-
-Three entry points are installed: `sensor-stream` (acquisition), `fusionlab`
-(processing and algorithms) and `fusion-viewer` (viewer logs).
-
-### Capture: `sensor-stream`
-
-```bash
-# Wi-Fi: phone and laptop on the same network; app sends to laptop LAN IP, port 5678.
-sensor-stream listen --record --output-dir data/sessions/new_experiment
-# USB, with optional live camera preview:
-sensor-stream listen --transport usb --live --record --output-dir data/sessions/new_experiment
-# Timed stop (timer starts at listener startup, including connection wait):
-sensor-stream listen --record --duration 60 --output-dir data/sessions/timed
-```
-
-Enable the desired sensors in the app. Stop with Ctrl+C to drain and finalize
-decoded samples. USB was the reliable choice for combined high-rate recording;
-Wi-Fi camera streams accumulated substantial backlog in tests.
-
-| Command | Purpose and options |
-| --- | --- |
-| `listen` | Receive and optionally record. `--transport {wifi,usb}`, `--host`, `--port` (Wi-Fi), `--usb-port` (phone port, default 2345), `--usb-udid`, `--record`, `--output-dir` (default `data/sessions`), `--duration SECONDS`, `--live`, `--display-rotation {0,90,180,270}` (preview only), `--queue-capacity`, `--overflow-policy {raise,drop_oldest}`, `--print-samples` |
-| `inspect CAPTURE` | Summarize a capture. `--plot`, `--plot-output PATH` |
-| `replay-camera CAPTURE` | Browser replay comparing source and receive timing. `--output HTML` |
-| `analyze-depth CAPTURE` | Depth validity and timestamp-paired RGB edges. `--output-dir`, `--tolerance-ms`, `--camera-stream`, `--edge-threshold` (raw units, default 100), `--plot` |
-
-### Inspect and visualize a capture
-
-```bash
-sensor-stream inspect "$WALK" --plot
-fusionlab visualize "$WALK"
-```
-
-`fusionlab visualize CAPTURE` opens the Rerun viewer. Options: `--rrd PATH` (export
-without GUI), `--export-log DIR` (portable log instead of Rerun),
-`--depth-metres-per-unit` (explicit depth scale, e.g. `0.001` for tested rear depth).
-
-### IMU baselines
-
-```bash
-fusionlab orientation "$WALK" --viewer
-fusionlab dead-reckoning "$WALK" --acceleration-unit g --viewer --route "$WALK/route.json"
-fusionlab replay "$WALK" --speed 1 --acceleration-unit g
-```
-
-| Command | Options |
-| --- | --- |
-| `orientation` | Gyro integration vs phone orientation. `--max-gap SECONDS`, `--inverse-reference`, `--plot`, `--plot-output`, `--output JSONL`, `--viewer`, `--rrd`, `--export-log` |
-| `dead-reckoning` | Exploratory position integration. `--acceleration-unit {g,m/s2}`, `--bias-interval START END`, `--stationary START END` (repeatable), `--max-gap`, `--route route.json`, `--plot`, `--plot-output`, `--output`, `--summary-output`, `--viewer`, `--rrd`, `--export-log` |
-| `replay` | IMU samples as JSON lines. `--speed` (0 immediate, 1 recorded timing), `--acceleration-unit` |
-
-These are separate baselines, not fused inputs to VO.
-
-### Camera calibration
-
-```bash
-fusionlab calibration-target                      # writes docs/calibration_target/
-fusionlab calibrate-camera CALIBRATION_CAPTURE --square-mm 25
-fusionlab validate-calibration VERIFICATION_CAPTURE EXISTING_CALIBRATION_JSON \
-  --output-dir NEW_VALIDATION_DIRECTORY
-```
-
-`calibrate-camera` options: `--square-mm` (measured printed square), `--columns`/
-`--rows` (inner corners, default 9×6), `--stride` (default every 15th frame),
-`--max-views` (default 40), `--camera-stream`, `--output-dir`. Use the measured
-square size of your own print.
-
-`validate-calibration` holds an existing fit fixed on a **separate** capture and
-scores held-out corners, writing `summary.json` to a new `--output-dir` (required).
-Options: `--stride` (default every 60th frame), `--max-views` (default 40),
-`--image-list` (a prior `detections.json` whose `accepted_images` replace stride
-sampling). The full procedure is in
-[camera calibration](docs/5_camera_and_visual_odometry.md#camera-calibration).
-
-### Feature tracking and visual odometry
-
-```bash
-OUTPUT="$WALK/analysis/runs/tracking_new"
-fusionlab track-features "$WALK" --output-dir "$OUTPUT" \
-  --display-rotation 90 --rrd "$OUTPUT/replay.rrd"
-
-fusionlab two-view "$WALK" --tracks "$TRACKS" \
-  --frame-a 1000 --frame-b 1010 --output-dir "$WALK/analysis/runs/two_view_new"
-fusionlab camera-motion --tracks "$TRACKS" --calibration "$CALIBRATION" \
-  --frame-a 1000 --frame-b 1010 --output-dir "$WALK/analysis/runs/motion_new"
-
-OUTPUT="$WALK/analysis/runs/vo_new"
-fusionlab visual-odometry --tracks "$TRACKS" --calibration "$CALIBRATION" \
-  --landmark-policy refinement --bundle-adjustment --seed 0 \
-  --output-dir "$OUTPUT" --rrd "$OUTPUT/replay.rrd"
-```
-
-`track-features` options: `--output-dir`, `--max-width` (default 640),
-`--max-features` (default 400), `--max-frames` (smoke tests), `--camera-stream`,
-`--display-rotation {0,90,180,270}` (overlays only), `--viewer`, `--rrd`.
-
-The VO command above reproduces the inspected experimental configuration, not the
-CLI defaults. Omit `--bundle-adjustment` for landmark-only refinement.
-
-| `visual-odometry` option | Values; default first |
-| --- | --- |
-| `--pose-acceptance` | `baseline`, `refined` |
-| `--keyframe-policy` | `baseline`, `parallax` |
-| `--landmark-policy` | `baseline`, `validation`, `refinement`, `multiview` |
-| `--bundle-adjustment` | Off unless given (explicit opt-in) |
-| `--stride` / `--seed` | 5 / 0 |
-| `--max-frames`, `--viewer`, `--rrd` | Smoke tests and visualization |
-
-Check [experiment results](docs/3_experiment_results.md) before choosing a variant.
-
-### Diagnose a saved VO run
-
-```bash
-fusionlab diagnose-vo "$CURRENT/local_ba" --capture "$WALK" \
-  --output-dir "$WALK/analysis/runs/motion_checks_new"
-```
-
-Replays the saved configuration, checks reproduction, then compares PnP, constant
-velocity prediction and gyro. It can take minutes with BA. `--imu-offset-ms` shifts
-camera timestamps when indexing IMU; `--camera-from-imu FILE` supplies a JSON 3×3
-rotation for full-axis comparison (otherwise only rotation magnitudes are compared).
-
-```bash
-fusionlab diagnose-map "$CURRENT/local_ba" --tracks "$TRACKS" --calibration "$CALIBRATION" \
-  --reference-states "$WALK/analysis/runs/orbslam3_fullrate_640/states.csv" \
-  --output-dir "$WALK/analysis/runs/map_diagnostics_new"
-```
-
-`diagnose-map` reads a saved run (no replay) and reports, per loss, visible tracks
-versus mapped landmarks, triangulation outcomes, the inferred reference-keyframe age,
-the parallax each track offers against its first observation, and recent-versus-older
-landmark errors at geometric losses. `--tracks`/`--calibration` override the paths
-saved in the run (older runs record historical paths); `--reference-states` adds the
-ORB-SLAM3 state at each loss.
-
-### Benchmark against ground truth (EuRoC)
-
-```bash
-SOURCE=data/benchmarks/euroc/source/MH_01_easy      # extracted ASL sequence
-CAPTURE=data/benchmarks/euroc/MH_01_easy
-fusionlab import-euroc "$SOURCE" --output-dir "$CAPTURE"
-fusionlab track-features "$CAPTURE" --display-rotation 0 \
-  --output-dir "$CAPTURE/analysis/current/tracks"
-fusionlab visual-odometry --tracks "$CAPTURE/analysis/current/tracks/tracks.jsonl" \
-  --calibration "$CAPTURE/calibration.json" --stride 1 --seed 0 \
-  --output-dir "$CAPTURE/analysis/runs/baseline"
-fusionlab evaluate-trajectory "$CAPTURE/analysis/runs/baseline" \
-  --groundtruth "$CAPTURE/groundtruth.json" \
-  --output-dir "$CAPTURE/analysis/comparisons/baseline"
-```
-
-`evaluate-trajectory` option: `--max-gap-ms` (largest reference gap to interpolate,
-default 50). Use stride 1 on EuRoC. For the comparison configuration, conventions
-and how to read the report, see [benchmarking](docs/7_benchmarking.md). The
-external ORB-SLAM3 driver is documented in [benchmarks/orbslam3](benchmarks/orbslam3/README.md).
-
-### Viewer: `fusion-viewer` and examples
-
-```bash
-python examples/viewer_producer.py               # writes demo.fvl
-fusion-viewer open demo.fvl
-python examples/localization_demo.py --output localization-demo.fvl
-fusion-viewer open localization-demo.fvl --rrd localization-demo.rrd
-```
-
-`fusion-viewer open LOG` opens a portable log in Rerun; `--rrd PATH` exports instead
-of opening a GUI. The examples are synthetic rendering demos, not algorithms.
-
-## Tests and formatting
-
-```bash
-python -m pip install -e ".[dev,odometry,viewer,plot,live,benchmark]"
-PYTHONPATH=src python -m unittest discover -s tests -v                    # full suite
-PYTHONPATH=src python -m unittest discover -s tests/unit -t tests         # unit only (fast)
-PYTHONPATH=src python -m unittest discover -s tests/integration -t tests  # integration only
-PYTHONPATH=src python -m unittest discover -s tests -p test_policies.py   # one file
-python -m black --workers 1 src tests examples benchmarks
-python -m mypy src/fusionlab/vision/rays.py                   # type-check (see below)
-python3 scripts/restore_data_layout.py --check               # data layout audit
-```
-
-mypy is configured in `pyproject.toml` (OpenCV, SciPy and Rerun are treated as
-untyped). The project is not yet clean as a whole (61 errors on 2026-10-24); check
-the modules you change. Fully annotated modules (the VO estimator, `pnp`,
-`triangulation`, local BA, calibrated motion, feature tracking, VO motion
-diagnostics, the VO replay, ground-truth evaluation and the EuRoC importer) should
-also pass with `--disallow-untyped-defs`.
-Array annotations use `fusionlab._typing` aliases imported under `TYPE_CHECKING`,
-so NumPy stays optional at runtime.
-
-For behavior-neutral refactors, `scripts/output_parity.sh REFERENCE_SRC CANDIDATE_SRC
-WORK_DIR` runs tracking, VO policy variants, two-view, camera-motion and diagnose-vo
-on the walking capture, plus import-euroc → tracking → VO → evaluate-trajectory on a
-sequence generated by `scripts/make_synthetic_euroc.py OUTPUT`, with both source
-trees and compares every output byte for byte (reference: a `git worktree add
---detach` checkout of the previous commit).
-
-Unit tests in `tests/unit/` mirror the source tree (`sensor_stream`, `fusionlab`,
-`fusion_viewer`, `benchmarks`); `tests/integration/` covers end-to-end capture,
-pipelines and viewer exports; shared fixtures are in `tests/support/`. Tests whose
-optional extras are missing are skipped, so install the extras before validating
-algorithms. Generated Protobuf is excluded
-from formatting. Passing tests verify controlled behavior on synthetic fixtures;
-they do not establish real-world localization accuracy.
-
-`scripts/restore_data_layout.py --check` verifies the recorded data consolidation;
-`--restore` reverses those moves and must not be used just to validate (read the
-[data index](data/README.md) first).

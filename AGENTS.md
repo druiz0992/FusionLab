@@ -25,6 +25,7 @@ or historical analysis outputs to get oriented; use [data/README.md](data/README
 | `AGENTS.md` | Rules to follow in every session (this file) |
 | `README.md` | How to install, run every command and its options, and run tests |
 | `docs/1_…` to `docs/7_…` | Everything else, numbered in reading order |
+| `src/<package>/README.md` | Internal design of that package: data flow, modules, formats, how to extend it. docs/4–7 give the overview, conventions and results, and link to it |
 | `data/**/README.md`, `benchmarks/*/README.md` | Per-capture, per-run and per-tool reports kept beside their data/code |
 
 - Keep each fact in one place and link to it; do not duplicate numbers or
@@ -36,6 +37,7 @@ or historical analysis outputs to get oriented; use [data/README.md](data/README
   data or decision it describes. When docs disagree with code or artifacts,
   verify which is right and correct the wrong one; report unresolved doubt.
 - Where things go: new commands/options → `README.md`; architecture → `1_`;
+  how a package works inside → `src/<package>/README.md`;
   capabilities, limitations, priorities and unfinished work → `2_`; measured
   outcomes and retained/rejected variants → `3_`; component behavior → `4_`–`7_`;
   selected data/results → `data/README.md` and the capture guides.

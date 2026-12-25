@@ -118,7 +118,7 @@ policy registries, `cli/` package, `sensor_stream/inspection/`, tests in
 two-view motion, the feature tracker, VO diagnostics and the VO viewer replay.
 Group-1 typing pass done 2026-10-24: the six group-1 files plus new
 `vision/odometry/pnp.py` and `triangulation.py` pass mypy with
-`--disallow-untyped-defs` (project total 84 → 62 errors). Estimator state uses
+`--disallow-untyped-defs` (project total 84 → 62 errors; 61 after group 2). Estimator state uses
 typed objects (anchor, keyframe, BA window frame, `PnpSnapshot`, triangulation
 counts), BA returns a `WindowAdjustment` and raises `DegenerateAnchorBaseline`.
 Group 2 done 2026-10-24: `evaluate_run` and `import_sequence` split into typed

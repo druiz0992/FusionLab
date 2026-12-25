@@ -2,7 +2,7 @@
 
 Updated 2026-10-21. This describes the camera-only pipeline in processing order:
 calibration, feature tracking, then the monocular VO estimator and its
-diagnostics. Commands and options are in the [README](../README.md#camera-calibration);
+diagnostics. Commands and options are in the [README](../README.md#3-calibrate-the-camera-once-per-camera-setup);
 measured outcomes are in [3. Experiment results](3_experiment_results.md).
 
 ## Camera calibration

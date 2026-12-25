@@ -2,7 +2,7 @@
 
 Updated 2026-10-21 from the 2026-10-18 implementation reference. `fusion_viewer`
 is independent of the acquisition and algorithm packages. Commands are in the
-[README](../README.md#viewer-fusion-viewer-and-examples).
+[README](../README.md#viewer-examples).
 
 ## Implemented boundary
 
