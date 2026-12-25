@@ -45,6 +45,7 @@ def multiply(a: Quaternion, b: Quaternion) -> Quaternion:
 
 
 def angle(a: Quaternion, b: Quaternion) -> float:
+    """Rotation angle between two orientations, in degrees (0 to 180)."""
     # q and -q represent the same rotation, so use the absolute dot product.
     dot = abs(sum(x * y for x, y in zip(normalize(a), normalize(b))))
     # Clamp roundoff above 1 before acos; the quaternion angle is half the rotation.
@@ -146,6 +147,7 @@ def integrate(
 
 
 def summary(estimates: list[OrientationEstimate]) -> dict:
+    """Sample, segment and error statistics (degrees) of an integration."""
     # Only samples with a usable phone reference contribute to error statistics.
     errors = [e.error_deg for e in estimates if e.error_deg is not None]
     return {
@@ -160,6 +162,7 @@ def summary(estimates: list[OrientationEstimate]) -> dict:
 
 
 def plot(estimates: list[OrientationEstimate], output: Path) -> None:
+    """Plot integrated versus phone-reported orientation and their angle error."""
     if not estimates:
         raise ValueError("No IMU samples to plot")
     try:

@@ -14,6 +14,7 @@ GPS_SCATTER_NOTE = (
 
 
 def validate_gps(event: dict[str, Any]) -> None:
+    """Raise ValueError unless a GPS event's numbers are finite and in range."""
     for key in ("latitude", "longitude", "altitude"):
         value = event[key]
         if value is not None and (
@@ -33,6 +34,7 @@ def validate_gps(event: dict[str, Any]) -> None:
 
 
 def valid_fix(sample: dict[str, Any]) -> bool:
+    """True for a fix with a status and finite latitude and longitude."""
     lat, lon = sample["latitude"], sample["longitude"]
     return (
         sample["status"] in (0, 1, 2)
@@ -44,6 +46,7 @@ def valid_fix(sample: dict[str, Any]) -> bool:
 
 
 def covariance_sigma(sample: dict[str, Any]) -> tuple[float, float, float] | None:
+    """Standard deviations (m, east/north/up) from a reported covariance, or None."""
     cov = sample["position_covariance"]
     if sample["position_covariance_type"] not in (1, 2, 3) or len(cov) != 9:
         return None
@@ -52,7 +55,8 @@ def covariance_sigma(sample: dict[str, Any]) -> tuple[float, float, float] | Non
     diagonal = [cov[i] for i in (0, 4, 8)]
     if any(v is None or v < 0 for v in diagonal):
         return None
-    return tuple(sqrt(v) for v in diagonal)
+    sigma_x, sigma_y, sigma_z = (sqrt(v) for v in diagonal)
+    return sigma_x, sigma_y, sigma_z
 
 
 def local_xy(sample: dict[str, Any], origin: dict[str, Any]) -> tuple[float, float]:
@@ -66,6 +70,7 @@ def local_xy(sample: dict[str, Any], origin: dict[str, Any]) -> tuple[float, flo
 
 
 def gps_summary(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fix counts, rates and accuracy per GPS stream."""
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for event in events:
         if event["type"] == "GpsSample":
@@ -130,6 +135,7 @@ def gps_summary(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def plot_gps(events: list[dict[str, Any]], output: Path) -> None:
+    """Plot the GPS track (local metres) and fix quality over time."""
     samples = [e for e in events if e["type"] == "GpsSample"]
     if not samples:
         raise ValueError("No GPS samples to plot")
@@ -144,7 +150,7 @@ def plot_gps(events: list[dict[str, Any]], output: Path) -> None:
     good = [s for s in samples if valid_fix(s)]
     origin = good[0] if good else None
     time_origin = samples[0]["received_monotonic_ns"]
-    groups = {}
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for s in samples:
         groups.setdefault((s["session_id"], s["stream_id"]), []).append(s)
     for index, rows in enumerate(groups.values()):

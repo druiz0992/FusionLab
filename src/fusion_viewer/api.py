@@ -1,5 +1,14 @@
+"""Viewer client: checks every declaration and message before a sink sees it.
+
+Producers (FusionLab exports, examples) talk to `ViewerClient`; it validates
+identifiers, timestamps, frames and payloads, then forwards them unchanged to a
+`Sink` (a portable log or the Rerun renderer). Invalid data raises ValueError
+here, so a backend never has to guess or repair it.
+"""
+
 from math import isfinite
 import re
+from types import TracebackType
 from typing import Protocol
 from .models import (
     RunSpec,
@@ -20,15 +29,30 @@ from .models import (
 class Sink(Protocol):
     """Backend boundary shared by portable logs and interactive renderers."""
 
-    def register_run(self, run: RunSpec) -> None: ...
-    def register_frame(self, run_id: str, frame: FrameSpec) -> None: ...
-    def publish(self, run_id: str, message: Message) -> None: ...
-    def flush(self) -> None: ...
-    def close(self) -> None: ...
+    def register_run(self, run: RunSpec) -> None:
+        """Declare a run (one producer session) before its frames and messages."""
+        ...
+
+    def register_frame(self, run_id: str, frame: FrameSpec) -> None:
+        """Declare a spatial frame (axes and units) within a run."""
+        ...
+
+    def publish(self, run_id: str, message: Message) -> None:
+        """Store or draw one already validated message."""
+        ...
+
+    def flush(self) -> None:
+        """Write out anything buffered."""
+        ...
+
+    def close(self) -> None:
+        """Flush and release the backend; no calls may follow."""
+        ...
 
 
 # IDs may contain slash-separated path components, but no empty parts or dots.
 def identifier(value: str) -> None:
+    """Raise ValueError unless `value` is a valid run, frame or entity ID."""
     if not isinstance(value, str) or not re.fullmatch(
         r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*", value
     ):
@@ -46,22 +70,30 @@ class ViewerClient:
         self.sink = sink
         # Keep declarations locally so messages can be checked before reaching a backend.
         # Frame and entity keys include the run ID to keep different runs independent.
-        self.runs = {}
-        self.frames = {}
-        self.entities = {}
+        self.runs: dict[str, RunSpec] = {}
+        self.frames: dict[tuple[str, str], FrameSpec] = {}
+        # (run, entity) -> message type; (run, entity, "frame") -> frame ID.
+        self.entities: dict[tuple[str, ...], object] = {}
         self.closed = False
 
-    def __enter__(self):
+    def __enter__(self) -> "ViewerClient":
         return self
 
-    def __exit__(self, *args):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
         self.close()
 
-    def _open(self):
+    def _open(self) -> None:
+        """Raise RuntimeError once the client is closed."""
         if self.closed:
             raise RuntimeError("Viewer client is closed")
 
     def register_run(self, run: RunSpec) -> str:
+        """Declare `run` (repeating an identical declaration is allowed); its ID."""
         self._open()
         identifier(run.id)
         # Repeating an identical declaration is safe; reusing its ID with new data is not.
@@ -74,6 +106,7 @@ class ViewerClient:
         return run.id
 
     def register_frame(self, run: str, frame: FrameSpec) -> None:
+        """Declare `frame` in `run`; units must be "m" or "arbitrary"."""
         self._open()
         identifier(frame.id)
         if run not in self.runs:
@@ -170,7 +203,8 @@ class ViewerClient:
 
             # Use the same shape/finite-value rules for walls, paths and particle poses.
             # Tuples keep published coordinate collections immutable.
-            def vectors(values, size):
+            def vectors(values: object, size: int) -> None:
+                """Raise unless `values` is a tuple of finite `size`-tuples."""
                 if not isinstance(values, tuple) or any(
                     not isinstance(v, tuple)
                     or len(v) != size
@@ -226,11 +260,13 @@ class ViewerClient:
         if isinstance(message, (Map2D, Pose2D, Trajectory2D, Particles2D)):
             self.entities[(run, message.entity_id, "frame")] = message.frame_id
 
-    def flush(self):
+    def flush(self) -> None:
+        """Ask the sink to write out buffered data."""
         self._open()
         self.sink.flush()
 
-    def close(self):
+    def close(self) -> None:
+        """Flush and close the sink; later calls raise RuntimeError."""
         if not self.closed:
             try:
                 self.sink.flush()

@@ -10,6 +10,7 @@ from sensor_stream.inspection import load_capture
 
 
 def read_samples(capture: Path) -> Iterator[ImuSample]:
+    """Yield the capture's IMU samples in recorded order, as typed samples."""
     _, events = load_capture(capture)
     for event in events:
         if event["type"] == "ImuSample":

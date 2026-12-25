@@ -62,6 +62,7 @@ class FrameResult:
 
     @property
     def is_tracking(self) -> bool:
+        """True when this frame has an accepted pose."""
         return self.status == TrackingStatus.TRACKING
 
     @classmethod

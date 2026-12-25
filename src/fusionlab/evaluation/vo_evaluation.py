@@ -4,6 +4,7 @@ import json
 from math import acos, degrees, sqrt
 from pathlib import Path
 from statistics import median
+from typing import Any
 
 # Method caveats saved with every report (what the numbers do not show).
 SUMMARY_LIMITS = (
@@ -14,11 +15,11 @@ SUMMARY_LIMITS = (
 )
 
 
-def summarize_run(directory: Path):
+def summarize_run(directory: Path) -> dict[str, Any]:
     """Describe continuity and pose stability without claiming ground-truth accuracy."""
     with (directory / "poses.jsonl").open() as file:
         rows = [json.loads(line) for line in file]
-    groups = {}
+    groups: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         if row["status"] == "tracking":
             groups.setdefault(row["segment"], []).append(row)
@@ -27,7 +28,7 @@ def summarize_run(directory: Path):
         for group in groups.values()
     ]
     rotation_steps = []
-    large_step_ratios = []
+    large_step_ratios: list[float] = []
     for group in groups.values():
         translation_steps = []
         for previous, current in zip(group, group[1:]):
@@ -70,7 +71,9 @@ def summarize_run(directory: Path):
     }
 
 
-def inspect_translation_jumps(directory: Path, *, limit=5):
+def inspect_translation_jumps(
+    directory: Path, *, limit: int = 5
+) -> list[dict[str, Any]]:
     """Rank within-segment steps relative to that segment's median step.
 
     Large ratios are inspection candidates, not proof of an erroneous pose.
@@ -78,7 +81,7 @@ def inspect_translation_jumps(directory: Path, *, limit=5):
     """
     with (directory / "poses.jsonl").open() as file:
         rows = [json.loads(line) for line in file]
-    groups = {}
+    groups: dict[int, list[dict[str, Any]]] = {}
     for row in rows:
         if row["status"] == "tracking":
             groups.setdefault(row["segment"], []).append(row)

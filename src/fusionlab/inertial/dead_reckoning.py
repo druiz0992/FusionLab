@@ -14,6 +14,12 @@ from fusionlab.inertial.orientation import conjugate, multiply, normalize
 ZERO: Vector3 = (0.0, 0.0, 0.0)
 
 
+def _vector3(values: Iterable[float]) -> Vector3:
+    """Three values as a Vector3; raises ValueError for any other count."""
+    x, y, z = values
+    return x, y, z
+
+
 @dataclass(frozen=True, slots=True)
 class PositionEstimate:
     session_id: str
@@ -106,8 +112,8 @@ def integrate_position(
             raise ValueError(
                 "Bias interval requires at least two samples from the first stream"
             )
-        bias = tuple(mean(v[i] for v in selected) for i in range(3))
-    states = {}
+        bias = _vector3(mean(v[i] for v in selected) for i in range(3))
+    states: dict[tuple[str, str], PositionEstimate] = {}
     estimates = []
     segment = 0
     for row, vector in zip(rows, vectors):
@@ -120,7 +126,7 @@ def integrate_position(
                 "Position experiment requires phone orientation on every sample"
             )
         q = normalize(row.orientation)
-        body = tuple(a - b for a, b in zip(vector, bias))
+        body = _vector3(a - b for a, b in zip(vector, bias))
         # Embed acceleration as a pure quaternion: q * (a, 0) * q^-1.
         # The input is already gravity compensated under this convention.
         rotated = multiply(multiply(q, (*body, 0.0)), conjugate(q))[:3]
@@ -135,14 +141,14 @@ def integrate_position(
         else:
             current_segment = previous.segment
             # Trapezoidal integration uses the mean of the two endpoint accelerations.
-            velocity = tuple(
+            velocity = _vector3(
                 v + 0.5 * (a + b) * dt
                 for v, a, b in zip(
                     previous.velocity_m_s, previous.acceleration_reference_m_s2, rotated
                 )
             )
             # Constant linearly changing acceleration over the interval.
-            position = tuple(
+            position = _vector3(
                 p + v * dt + (a / 3 + b / 6) * dt * dt
                 for p, v, a, b in zip(
                     previous.position_m,
@@ -270,6 +276,7 @@ def summarize(result: DeadReckoningResult) -> dict:
 def plot(
     result: DeadReckoningResult, uncorrected: DeadReckoningResult, output: Path
 ) -> None:
+    """Plot position, velocity and acceleration, with and without bias removal."""
     if not result.estimates:
         raise ValueError("No samples to plot")
     try:

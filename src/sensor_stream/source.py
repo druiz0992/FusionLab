@@ -74,6 +74,7 @@ class SensorStreamSource:
         return int(self._server.sockets[0].getsockname()[1])
 
     def stats(self) -> SourceStats:
+        """A snapshot of the receiver counters and queue depth."""
         # Return an immutable snapshot rather than exposing mutable receiver state.
         return replace(self._stats, queue_depth=len(self._queue))
 
@@ -140,6 +141,7 @@ class SensorStreamSource:
         self._wake.set()
 
     async def events(self) -> AsyncIterator[SensorEvent]:
+        """Yield received events in order; only one consumer at a time."""
         if not self._opened:
             raise RuntimeError("Open source using async with first")
         if self._consuming:

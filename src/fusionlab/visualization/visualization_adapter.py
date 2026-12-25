@@ -4,7 +4,11 @@ import json
 from math import sqrt, isfinite
 from pathlib import Path
 from hashlib import sha256
+from typing import TYPE_CHECKING, Any
+
 from fusion_viewer import (
+    Trajectory2D,
+    ViewerClient,
     RunSpec,
     FrameSpec,
     SampleTime,
@@ -15,8 +19,18 @@ from fusion_viewer import (
     SegmentBoundary,
 )
 
+if TYPE_CHECKING:
+    from fusionlab.inertial.dead_reckoning import DeadReckoningResult
+    from fusionlab.inertial.orientation import OrientationEstimate
 
-def export_capture(capture: Path, viewer, *, depth_metres_per_unit=None) -> int:
+
+def export_capture(
+    capture: Path,
+    viewer: ViewerClient,
+    *,
+    depth_metres_per_unit: float | None = None,
+) -> int:
+    """Publish every recorded sensor event of `capture`; the number published."""
     run = viewer.register_run(
         RunSpec("capture", f"FusionLab recording: {capture.name}")
     )
@@ -55,7 +69,8 @@ def export_capture(capture: Path, viewer, *, depth_metres_per_unit=None) -> int:
             )
             last[event["session_id"]] = stamp.ticks_ns
 
-            def scalar(name, value, unit):
+            def scalar(name: str, value: float | None, unit: str) -> None:
+                """Publish one finite scalar channel; skip missing values."""
                 if value is not None and isfinite(value):
                     viewer.publish(
                         run,
@@ -147,7 +162,9 @@ def export_capture(capture: Path, viewer, *, depth_metres_per_unit=None) -> int:
     return count
 
 
-def export_orientation(estimates, viewer) -> int:
+def export_orientation(
+    estimates: list["OrientationEstimate"], viewer: ViewerClient
+) -> int:
     """Compare relative gyro/phone rotations in each integration segment's frame.
 
     Both start at identity, equivalent to aligning the gyro to the first phone
@@ -209,9 +226,13 @@ def export_orientation(estimates, viewer) -> int:
     return len(estimates)
 
 
-def export_position(result, viewer, *, route_path=None) -> int:
+def export_position(
+    result: "DeadReckoningResult",
+    viewer: ViewerClient,
+    *,
+    route_path: Path | None = None,
+) -> int:
     """Render XY dead reckoning and an optional, separately framed route sketch."""
-    from fusion_viewer import Trajectory2D
 
     if not result.estimates:
         raise ValueError("No position estimates to visualize")
@@ -243,7 +264,7 @@ def export_position(result, viewer, *, route_path=None) -> int:
         )
     # Keep a separate trajectory for every integration segment because each
     # segment resets its origin and does not establish continuity with the next.
-    paths = {}
+    paths: dict[str, list[tuple[float, float]]] = {}
     for i, estimate in enumerate(result.estimates):
         frame = f"phone_reference_segment_{estimate.segment}"
         if frame not in paths:

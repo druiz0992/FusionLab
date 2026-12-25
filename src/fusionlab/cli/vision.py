@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from fusionlab.cli._common import print_json, rerun_viewer_factory
+from fusionlab.cli._common import Commands, print_json, rerun_viewer_factory
 from fusionlab.vision.odometry.policies import (
     KEYFRAME_POLICIES,
     LANDMARK_POLICIES,
@@ -14,7 +14,8 @@ from fusionlab.vision.odometry.policies import (
 DISPLAY_ROTATIONS = (0, 90, 180, 270)
 
 
-def register(commands) -> None:
+def register(commands: Commands) -> None:
+    """Add this module's subcommands to `commands`."""
     _register_calibration(commands)
     _register_tracking(commands)
     _register_two_view(commands)
@@ -24,7 +25,7 @@ def register(commands) -> None:
 # -- Calibration --------------------------------------------------------------
 
 
-def _register_calibration(commands) -> None:
+def _register_calibration(commands: Commands) -> None:
     board = commands.add_parser(
         "calibration-target", help="Generate printable A4 checkerboard"
     )
@@ -76,6 +77,7 @@ def _register_calibration(commands) -> None:
 
 
 def run_calibration_target(args: argparse.Namespace) -> None:
+    """Write the printable checkerboard (PDF and SVG)."""
     from fusionlab.vision.calibration import target
 
     target(args.output_dir)
@@ -83,6 +85,7 @@ def run_calibration_target(args: argparse.Namespace) -> None:
 
 
 def run_calibrate_camera(args: argparse.Namespace) -> None:
+    """Fit the camera intrinsics to a checkerboard capture and print the report."""
     from fusionlab.vision.calibration import calibrate
 
     report = calibrate(
@@ -99,6 +102,7 @@ def run_calibrate_camera(args: argparse.Namespace) -> None:
 
 
 def run_validate_calibration(args: argparse.Namespace) -> None:
+    """Check an existing calibration on a second checkerboard capture, no refitting."""
     from fusionlab.vision.calibration_validation import validate_calibration
 
     result = validate_calibration(
@@ -116,7 +120,7 @@ def run_validate_calibration(args: argparse.Namespace) -> None:
 # -- Feature tracking ---------------------------------------------------------
 
 
-def _register_tracking(commands) -> None:
+def _register_tracking(commands: Commands) -> None:
     tracking = commands.add_parser(
         "track-features", help="Track camera image features without estimating pose"
     )
@@ -141,6 +145,7 @@ def _register_tracking(commands) -> None:
 
 
 def run_track_features(args: argparse.Namespace) -> None:
+    """Follow image features across a capture's frames and save tracks.jsonl."""
     from fusionlab.vision.feature_tracking import TrackingConfig, track_capture
 
     report = track_capture(
@@ -158,7 +163,7 @@ def run_track_features(args: argparse.Namespace) -> None:
 # -- Two-frame geometry -------------------------------------------------------
 
 
-def _register_two_view(commands) -> None:
+def _register_two_view(commands: Commands) -> None:
     geometry = commands.add_parser(
         "two-view", help="Uncalibrated geometry from shared feature tracks"
     )
@@ -185,6 +190,7 @@ def _register_two_view(commands) -> None:
 
 
 def run_two_view(args: argparse.Namespace) -> None:
+    """Draw and score the epipolar geometry between two tracked frames."""
     from fusionlab.vision.two_view import analyze_pair
 
     report = analyze_pair(
@@ -199,6 +205,7 @@ def run_two_view(args: argparse.Namespace) -> None:
 
 
 def run_camera_motion(args: argparse.Namespace) -> None:
+    """Estimate the calibrated relative motion between two tracked frames."""
     from fusionlab.vision.calibrated_motion import analyze_motion
 
     report = analyze_motion(
@@ -214,7 +221,7 @@ def run_camera_motion(args: argparse.Namespace) -> None:
 # -- Visual odometry ----------------------------------------------------------
 
 
-def _register_visual_odometry(commands) -> None:
+def _register_visual_odometry(commands: Commands) -> None:
     vo = commands.add_parser(
         "visual-odometry", help="Experimental multiframe monocular trajectory"
     )
@@ -247,6 +254,7 @@ def _register_visual_odometry(commands) -> None:
 
 
 def run_visual_odometry(args: argparse.Namespace) -> None:
+    """Run monocular VO over tracks.jsonl and print the run summary."""
     from fusionlab.vision.odometry.runner import run_odometry
 
     report = run_odometry(

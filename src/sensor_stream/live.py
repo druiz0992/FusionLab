@@ -3,7 +3,7 @@
 import asyncio
 from io import BytesIO
 from time import monotonic, monotonic_ns
-from typing import Callable
+from typing import Any, Callable
 
 from .models import CameraSample
 from .stats import SourceStats
@@ -17,6 +17,7 @@ class LatestFrame:
         self.skipped = 0
 
     def submit(self, frame: CameraSample) -> None:
+        """Offer a frame for display, replacing (and counting) one not yet shown."""
         if self.pending is not None:
             self.skipped += 1
         # Replace an unshown frame to keep preview latency bounded while recording
@@ -24,6 +25,7 @@ class LatestFrame:
         self.pending = frame
 
     def take(self) -> CameraSample | None:
+        """The newest unshown frame, or None."""
         frame, self.pending = self.pending, None
         return frame
 
@@ -56,7 +58,8 @@ class LiveCameraPreview:
         self.rotation = rotation
         self.stats = stats
         self.frames = LatestFrame()
-        self.photo = None
+        # Any: Pillow/Tk objects, imported only when the preview opens.
+        self.photo: Any = None
         self.displayed = 0
         self.decode_errors = 0
         self.last_receive: int | None = None
@@ -65,25 +68,30 @@ class LiveCameraPreview:
         self.root.bind("<Escape>", lambda _: self.stop())
         self.root.bind("q", lambda _: self.stop())
         self.root.bind("r", lambda _: self.rotate())
-        self._last_image = None
+        self._last_image: Any = None
 
     def stop(self) -> None:
+        """Ask the preview loop to end."""
         self.stopping = True
 
     def rotate(self) -> None:
+        """Turn the display a quarter turn clockwise (recordings are unchanged)."""
         self.rotation = (self.rotation + 90) % 360
         if self._last_image is not None:
             self._show(self._last_image)
 
     def submit(self, sample: CameraSample) -> None:
+        """Queue a camera frame for display."""
         self.frames.submit(sample)
 
-    def _decode(self, data: bytes):
+    def _decode(self, data: bytes) -> Any:
+        """Decode JPEG/PNG bytes into an RGB Pillow image."""
         with self.Image.open(BytesIO(data)) as image:
             image.load()
             return image.convert("RGB")
 
-    def _show(self, image) -> None:
+    def _show(self, image: Any) -> None:
+        """Rotate for display, fit the window, and show `image`."""
         # Display-only clockwise rotation: recorded bytes and coordinates stay intact.
         image = image.rotate(-self.rotation, expand=True)
         image.thumbnail(
@@ -94,6 +102,7 @@ class LiveCameraPreview:
         self.label.configure(image=self.photo, text="")
 
     async def run(self) -> None:
+        """Keep the window responsive and show the newest frame until stopped."""
         while not self.stopping:
             self.root.update()
             if self.stopping:
@@ -130,5 +139,6 @@ class LiveCameraPreview:
             await asyncio.sleep(1 / 30)
 
     def close(self) -> None:
+        """Stop the loop and close the window."""
         self.stopping = True
         self.root.destroy()

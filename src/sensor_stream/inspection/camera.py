@@ -8,6 +8,7 @@ from typing import Any
 
 
 def image_path(capture: Path, relative: str) -> Path:
+    """Absolute path of a recorded image; raises if it points outside `capture`."""
     # Resolve symlinks and parent components before checking containment so
     # recorded asset paths cannot lead readers outside the capture directory.
     target = (capture / relative).resolve()
@@ -17,6 +18,7 @@ def image_path(capture: Path, relative: str) -> Path:
 
 
 def check_frame(capture: Path, event: dict[str, Any]) -> None:
+    """Raise ValueError unless a camera event's fields and image file are consistent."""
     for key in ("width", "height", "image_size_bytes"):
         if type(event[key]) is not int or event[key] <= 0:
             raise ValueError(f"Camera {key} must be positive integer")
@@ -37,7 +39,8 @@ def check_frame(capture: Path, event: dict[str, Any]) -> None:
 
 
 def camera_summary(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    groups = {}
+    """Frame counts, rates, sizes and file checks per camera stream."""
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for e in events:
         if e["type"] == "CameraSample":
             groups.setdefault((e["session_id"], e["stream_id"]), []).append(e)
@@ -73,7 +76,12 @@ def camera_summary(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return result
 
 
-def plot_camera(events: list[dict[str, Any]], capture: Path, output: Path) -> None:
+def plot_camera(
+    events: list[dict[str, Any]], capture: Path | None, output: Path
+) -> None:
+    """Plot camera frame timing and sizes; image checks need the capture folder."""
+    if capture is None:
+        raise ValueError("Camera plots require capture folder")
     rows = [e for e in events if e["type"] == "CameraSample"]
     if not rows:
         raise ValueError("No camera frames to plot")

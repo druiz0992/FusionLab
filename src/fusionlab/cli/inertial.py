@@ -8,15 +8,16 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from fusionlab.cli._common import open_viewer_sink, write_jsonl
+from fusionlab.cli._common import Commands, open_viewer_sink, write_jsonl
 
 
-def register(commands) -> None:
+def register(commands: Commands) -> None:
+    """Add this module's subcommands to `commands`."""
     _register_orientation(commands)
     _register_dead_reckoning(commands)
 
 
-def _register_orientation(commands) -> None:
+def _register_orientation(commands: Commands) -> None:
     orientation = commands.add_parser(
         "orientation", help="Integrate gyro and compare with phone orientation"
     )
@@ -53,7 +54,7 @@ def _register_orientation(commands) -> None:
     orientation.set_defaults(handler=run_orientation)
 
 
-def _register_dead_reckoning(commands) -> None:
+def _register_dead_reckoning(commands: Commands) -> None:
     position = commands.add_parser(
         "dead-reckoning", help="Explore acceleration integration and drift"
     )

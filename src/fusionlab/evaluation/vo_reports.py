@@ -5,6 +5,7 @@ These summarize saved results for inspection; they do not change estimation.
 
 import json
 from pathlib import Path
+from typing import Any
 
 # Method caveats saved with every report (what the numbers do not show).
 FAILURE_INTERPRETATION = (
@@ -21,7 +22,7 @@ GEOMETRY_AUDIT_INTERPRETATION = (
 )
 
 
-def write_failure_report(output: Path):
+def write_failure_report(output: Path) -> dict[str, Any]:
     """Summarize observed failure conditions without asserting visual causes."""
     from collections import Counter
 
@@ -68,7 +69,7 @@ def write_failure_report(output: Path):
                 ],
             }
         )
-    report = {
+    report: dict[str, Any] = {
         "failure_count": len(failures),
         "failure_categories": dict(Counter(f["category"] for f in failures)),
         "failures": failures,
@@ -100,7 +101,7 @@ def write_failure_report(output: Path):
     return report
 
 
-def write_geometry_report(output: Path):
+def write_geometry_report(output: Path) -> dict[str, Any]:
     """Summarize triangulation sensitivity and counterfactual pose refinement."""
     from statistics import median
 
@@ -120,7 +121,7 @@ def write_geometry_report(output: Path):
     refined = [
         row for row in rows if row.get("refined_median_inlier_error_px") is not None
     ]
-    report = {
+    report: dict[str, Any] = {
         "triangulated_landmark_observations": len(angles),
         "median_admitted_parallax_deg": median(angles) if angles else None,
         "fraction_admitted_below_2_deg": (

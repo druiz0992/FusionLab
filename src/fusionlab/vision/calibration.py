@@ -3,6 +3,7 @@
 import json
 from math import isfinite
 from pathlib import Path
+from typing import Any
 
 # Method caveats saved with every report (what the numbers do not show).
 CALIBRATION_LIMITS = (
@@ -11,7 +12,8 @@ CALIBRATION_LIMITS = (
 )
 
 
-def dependencies():
+def dependencies() -> tuple[Any, Any]:
+    """(cv2, numpy), or ValueError naming the extra to install."""
     try:
         import cv2
         import numpy as np
@@ -89,7 +91,16 @@ def target(output: Path) -> None:
     )
 
 
-def fit_points(points, size, *, columns=9, rows=6, square_mm=25.0):
+def fit_points(
+    points: list[Any],
+    size: tuple[int, int],
+    *,
+    columns: int = 9,
+    rows: int = 6,
+    square_mm: float = 25.0,
+) -> dict[str, Any]:
+    """Fit intrinsics to detected corners (one array per view, original
+    pixels) and score them on held-out views; raises with under 15 views."""
     cv, np = dependencies()
     if not isfinite(square_mm) or square_mm <= 0:
         raise ValueError("Measured square size must be positive and finite")
@@ -177,12 +188,16 @@ def calibrate(
     output: Path,
     *,
     square_mm: float,
-    columns=9,
-    rows=6,
-    stride=15,
-    max_views=40,
-    camera_stream=None,
-) -> dict:
+    columns: int = 9,
+    rows: int = 6,
+    stride: int = 15,
+    max_views: int = 40,
+    camera_stream: str | None = None,
+) -> dict[str, Any]:
+    """Detect checkerboard corners in every `stride`-th frame, fit, and save.
+
+    Writes `calibration.json` and a report to `output`; raises ValueError when
+    the capture mixes streams or sizes, or too few views are usable."""
     from sensor_stream.inspection import load_capture
     from sensor_stream.inspection import image_path
 
@@ -209,7 +224,7 @@ def calibrate(
             "Mixed image dimensions; use a consistent camera configuration"
         )
     size = (frames[0]["width"], frames[0]["height"])
-    points = []
+    points: list[Any] = []
     accepted = []
     rejected = []
     output.mkdir(parents=True, exist_ok=True)

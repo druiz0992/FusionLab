@@ -1,3 +1,6 @@
+"""Decode one SensorStream Protobuf message into typed IMU, GPS, camera and
+depth records; malformed or inconsistent messages raise ValueError."""
+
 from dataclasses import dataclass
 from math import isfinite
 
@@ -97,6 +100,7 @@ def decode_message(
         # Retain unavailable GPS values as None so recordings can use strict JSON
         # without inventing a numeric fix for NaN or infinity.
         def finite(value: float) -> float | None:
+            """The value, or None when it is NaN or infinite."""
             return value if isfinite(value) else None
 
         lat, lon, alt = (finite(v) for v in (gps.latitude, gps.longitude, gps.altitude))

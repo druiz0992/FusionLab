@@ -11,7 +11,10 @@ recommendations (see docs/3_experiment_results.md).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+if TYPE_CHECKING:
+    from fusionlab._typing import Array, Rays
 
 # -- Pose acceptance ----------------------------------------------------------
 
@@ -74,13 +77,21 @@ LANDMARK_POLICIES: dict[str, LandmarkPolicy] = {
 class KeyframePolicy(Protocol):
     """Decides when to triangulate against the reference keyframe."""
 
-    name: str
-    # True when the decision is saved in diagnostics and a selected keyframe
-    # always becomes the new reference, even if it added no landmarks.
-    explicit: bool
+    # Read-only, so frozen dataclasses satisfy the protocol.
+    @property
+    def name(self) -> str:
+        """The policy's CLI name."""
+        ...
+
+    @property
+    def explicit(self) -> bool:
+        """True when the decision is saved in diagnostics and a selected
+        keyframe always becomes the new reference, even if it added no
+        landmarks."""
+        ...
 
     def decide(
-        self, reference_points: Any, reference_pose: Any, points: Any, pose: Any
+        self, reference_points: Rays, reference_pose: Array, points: Rays, pose: Array
     ) -> dict[str, Any]:
         """Return at least {"selected": bool, "reason": str}."""
         ...
@@ -93,7 +104,10 @@ class EveryFrameKeyframes:
     name: str = "baseline"
     explicit: bool = False
 
-    def decide(self, reference_points, reference_pose, points, pose):
+    def decide(
+        self, reference_points: Rays, reference_pose: Array, points: Rays, pose: Array
+    ) -> dict[str, Any]:
+        """Always select: triangulate against the reference every frame."""
         return {"selected": True, "reason": "baseline_try_every_frame"}
 
 
@@ -106,7 +120,10 @@ class ParallaxKeyframes:
     parallax_deg: float = 2.0
     survival_ratio: float = 0.6
 
-    def decide(self, reference_points, reference_pose, points, pose):
+    def decide(
+        self, reference_points: Rays, reference_pose: Array, points: Rays, pose: Array
+    ) -> dict[str, Any]:
+        """Select on enough parallax, or before too many tracks are lost."""
         return choose_keyframe(
             reference_points,
             reference_pose,
@@ -124,14 +141,14 @@ KEYFRAME_POLICIES: dict[str, KeyframePolicy] = {
 
 
 def choose_keyframe(
-    reference_points,
-    reference_pose,
-    current_points,
-    current_pose,
+    reference_points: Rays,
+    reference_pose: Array,
+    current_points: Rays,
+    current_pose: Array,
     *,
-    parallax_deg=2.0,
-    survival_ratio=0.6,
-):
+    parallax_deg: float = 2.0,
+    survival_ratio: float = 0.6,
+) -> dict[str, Any]:
     """Balance rotation-compensated ray motion against loss of shared tracks.
 
     This uses observed rays, not estimated landmark depths. Rotation-only motion

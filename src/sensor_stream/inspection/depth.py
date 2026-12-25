@@ -6,11 +6,13 @@ from math import isfinite
 from pathlib import Path
 from statistics import median
 import sys
+from typing import Any
 
 from .camera import image_path
 
 
 def depth_values(capture: Path, event: dict) -> array:
+    """Raw depth pixel values of one frame, in the recorded encoding's units."""
     code = {"16uc1": "H", "32fc1": "f"}.get(event["encoding"].lower())
     if code is None:
         raise ValueError(f"Unsupported depth encoding: {event['encoding']}")
@@ -26,6 +28,7 @@ def depth_values(capture: Path, event: dict) -> array:
 
 
 def check_depth(capture: Path, event: dict) -> None:
+    """Record in `event` whether its depth values are readable and finite."""
     if event["file_check"] != "ok":
         return
     try:
@@ -56,8 +59,9 @@ def check_depth(capture: Path, event: dict) -> None:
     }
 
 
-def depth_summary(events: list[dict]) -> list[dict]:
-    groups = {}
+def depth_summary(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Frame counts, rates and value ranges per depth stream."""
+    groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for e in events:
         if e["type"] == "DepthSample":
             groups.setdefault((e["session_id"], e["stream_id"]), []).append(e)
@@ -108,6 +112,7 @@ def depth_summary(events: list[dict]) -> list[dict]:
 
 
 def plot_depth(events: list[dict], capture: Path, output: Path) -> None:
+    """Plot depth frame timing and raw value ranges."""
     try:
         from matplotlib.figure import Figure
         from matplotlib.backends.backend_agg import FigureCanvasAgg

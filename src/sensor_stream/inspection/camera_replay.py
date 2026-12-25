@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 from .camera import image_path
@@ -10,12 +11,14 @@ from .capture import load_capture
 
 
 def write_replay(capture: Path, output: Path) -> int:
+    """Write an HTML page replaying the frames at source and receive times;
+    returns the number of frames."""
     _, events = load_capture(capture)
     frames = [e for e in events if e["type"] == "CameraSample"]
     if not frames:
         raise ValueError("Capture contains no camera frames")
     origin = frames[0]["received_monotonic_ns"]
-    starts = {}
+    starts: dict[Any, tuple[int, int]] = {}
     rows = []
     for index, e in enumerate(frames):
         if e["file_check"] != "ok":

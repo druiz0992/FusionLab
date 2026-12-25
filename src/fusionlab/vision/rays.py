@@ -6,14 +6,19 @@ distortion removed. The calibration is expressed in original stored pixels while
 tracks are in resized tracking pixels, so K is scaled per axis first.
 """
 
-from typing import Any
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 from fusionlab.vision.tracks import TrackFrame
+
+if TYPE_CHECKING:
+    from fusionlab._typing import Array, Rays
 
 SUPPORTED_DISTORTION_ORDER = ["k1", "k2", "p1", "p2", "k3"]
 
 
-def tracking_camera_matrix(row: TrackFrame, calibration: dict[str, Any]):
+def tracking_camera_matrix(row: TrackFrame, calibration: dict[str, Any]) -> Array:
     """Calibration K scaled from original pixels to this row's tracking pixels."""
     import numpy as np
 
@@ -27,7 +32,7 @@ def tracking_camera_matrix(row: TrackFrame, calibration: dict[str, Any]):
     return np.diag([*scale, 1.0]) @ np.asarray(calibration["camera_matrix"])
 
 
-def track_rays(row: TrackFrame, calibration: dict[str, Any]):
+def track_rays(row: TrackFrame, calibration: dict[str, Any]) -> tuple[Rays, Array]:
     """Return ({track ID: normalized ray (x, y)}, tracking-pixel K)."""
     import cv2 as cv
     import numpy as np

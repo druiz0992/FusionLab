@@ -5,14 +5,19 @@ evaluation reports together. Estimation logic lives in visual_odometry.py.
 """
 
 import json
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from fusionlab.evaluation.vo_reports import write_failure_report, write_geometry_report
 from fusionlab.vision.odometry.visual_odometry import MonocularOdometry
 from fusionlab.vision.tracks import read_track_frames
 from fusionlab.visualization.odometry_replay import OdometryReplay
+
+if TYPE_CHECKING:
+    from fusion_viewer import ViewerClient
 
 # Method caveats saved with every report (what the numbers do not show).
 CAMERA_CONFIGURATION_CAVEAT = (
@@ -26,16 +31,16 @@ def run_odometry(
     calibration: Path,
     output: Path,
     *,
-    stride=5,
-    max_frames=None,
-    viewer=None,
-    viewer_factory=None,
-    pose_acceptance="baseline",
-    keyframe_policy="baseline",
-    landmark_policy="baseline",
-    bundle_adjustment=False,
-    seed=0,
-):
+    stride: int = 5,
+    max_frames: int | None = None,
+    viewer: "ViewerClient | None" = None,
+    viewer_factory: "Callable[[], ViewerClient] | None" = None,
+    pose_acceptance: str = "baseline",
+    keyframe_policy: str = "baseline",
+    landmark_policy: str = "baseline",
+    bundle_adjustment: bool = False,
+    seed: int = 0,
+) -> dict[str, Any]:
     """Run sequential pose estimation; save failures as well as successful poses."""
     if stride < 1 or (max_frames is not None and max_frames < 1):
         raise ValueError("Counts must be positive")
@@ -54,7 +59,7 @@ def run_odometry(
     with ExitStack() as resources:
         if viewer_factory is not None:
             viewer = resources.enter_context(viewer_factory())
-        counts = {}
+        counts: dict[str, int] = {}
         processed = 0
         replay = OdometryReplay(viewer, tracks) if viewer else None
         with (output / "poses.jsonl").open("x") as out:

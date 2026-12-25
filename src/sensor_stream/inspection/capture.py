@@ -12,6 +12,7 @@ from .camera import check_frame, camera_summary, plot_camera
 
 
 def load_capture(path: Path) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Read metadata.json and events.jsonl, checking each event; (metadata, events)."""
     metadata = json.loads((path / "metadata.json").read_text())
     if not isinstance(metadata, dict):
         raise ValueError("metadata.json must contain an object")
@@ -81,6 +82,7 @@ def _groups(
 
 
 def summarize(metadata: dict[str, Any], events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Counts, rates, gaps and checks of every sensor in a capture."""
     counts = Counter(event["type"] for event in events)
     total = counts["ImuSample"]
     gps_total = counts["GpsSample"]
@@ -219,7 +221,9 @@ def _plot_non_depth(
                 angles.append(float("nan"))
             else:
                 refnorm = sqrt(sum(v * v for v in reference))
-                dot = abs(sum(a * b for a, b in zip(q, reference)) / (norm * refnorm))
+                dot = abs(
+                    sum(a * b for a, b in zip(q or (), reference)) / (norm * refnorm)
+                )
                 angles.append(degrees(2 * acos(min(1.0, dot))))
         axes[2].plot(times, angles, linewidth=0.8)
         source_dt = [
@@ -273,6 +277,7 @@ def _plot_non_depth(
 def plot_capture(
     events: list[dict[str, Any]], output: Path, *, capture: Path | None = None
 ) -> None:
+    """Plot IMU (and GPS, camera, depth when present) timing and values."""
     depth = [e for e in events if e["type"] == "DepthSample"]
     other = [e for e in events if e["type"] != "DepthSample"]
     has_other = any(

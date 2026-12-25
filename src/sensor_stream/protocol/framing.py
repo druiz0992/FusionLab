@@ -26,6 +26,7 @@ class ChunkParser:
         self.partial_started: float | None = None
 
     def check_timeout(self, now: float) -> None:
+        """Raise ProtocolError for a message whose chunks stopped arriving."""
         for message_id, assembly in self.pending.items():
             if now - assembly.started >= self.config.assembly_timeout_s:
                 raise ProtocolError(
@@ -40,12 +41,14 @@ class ChunkParser:
             )
 
     def finish(self) -> None:
+        """Raise ProtocolError if the connection ended inside a message."""
         if self.buffer or self.pending:
             raise ProtocolError(
                 f"Connection ended mid-message: {len(self.buffer)} buffered bytes, {len(self.pending)} incomplete messages"
             )
 
     def feed(self, data: bytes, now: float) -> list[bytes]:
+        """Add received bytes; return every message they complete, in order."""
         self.check_timeout(now)
         # TCP reads can split a header/payload or contain several chunks.
         # Keep incomplete bytes until a later feed supplies the rest.

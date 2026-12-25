@@ -1,3 +1,5 @@
+"""`fusion-viewer` command line: open a portable viewer log in Rerun."""
+
 import argparse
 from pathlib import Path
 from .api import ViewerClient
@@ -5,7 +7,8 @@ from .models import RunSpec, FrameSpec
 from .recording import read_log
 
 
-def main():
+def main() -> None:
+    """Parse arguments and replay the log through the validating client."""
     parser = argparse.ArgumentParser(description="Standalone localization viewer")
     commands = parser.add_subparsers(dest="command", required=True)
     opened = commands.add_parser("open", help="Open a portable viewer log with Rerun")

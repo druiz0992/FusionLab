@@ -33,6 +33,7 @@ class Track:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Track:
+        """A track from its tracks.jsonl form."""
         x, y = data["xy"]
         return cls(
             id=int(data["id"]),
@@ -41,6 +42,7 @@ class Track:
         )
 
     def to_json(self) -> dict[str, Any]:
+        """The tracks.jsonl form (age only when known)."""
         data: dict[str, Any] = {"id": self.id, "xy": list(self.xy)}
         if self.age_frames is not None:
             data["age_frames"] = self.age_frames

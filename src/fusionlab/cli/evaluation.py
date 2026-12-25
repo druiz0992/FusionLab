@@ -6,9 +6,11 @@ Diagnostics inspect saved runs; they never change estimator decisions.
 import argparse
 import json
 from pathlib import Path
+from fusionlab.cli._common import Commands
 
 
-def register(commands) -> None:
+def register(commands: Commands) -> None:
+    """Add this module's subcommands to `commands`."""
     diagnose = commands.add_parser(
         "diagnose-vo",
         help="Compare VO poses with CV prediction, spatial support and gyro",
@@ -56,6 +58,7 @@ def register(commands) -> None:
 
 
 def run_diagnose_vo(args: argparse.Namespace) -> None:
+    """Re-run a saved VO run and compare each pose with gyro and motion checks."""
     from fusionlab.evaluation.vo_motion_diagnostics import diagnose_run
 
     # No camera-from-IMU rotation is assumed unless one is supplied explicitly.
@@ -73,6 +76,7 @@ def run_diagnose_vo(args: argparse.Namespace) -> None:
 
 
 def run_diagnose_map(args: argparse.Namespace) -> None:
+    """Explain why a VO run's map ran out of landmarks before each loss."""
     from fusionlab.evaluation.map_maintenance import diagnose_map
 
     report = diagnose_map(
@@ -92,6 +96,7 @@ def run_diagnose_map(args: argparse.Namespace) -> None:
 
 
 def run_evaluate_trajectory(args: argparse.Namespace) -> None:
+    """Score a VO run against ground truth (per-segment alignment)."""
     from fusionlab.evaluation.ground_truth import evaluate_run
 
     result = evaluate_run(

@@ -52,6 +52,7 @@ class SessionRecorder:
         return self
 
     def write(self, event: SensorEvent) -> None:
+        """Append one event; camera and depth bytes go to files with size and hash."""
         if self._events is None:
             raise RuntimeError("Recorder is not open")
         # Store event metadata in JSONL, with camera/depth bytes in separate files.
@@ -100,6 +101,7 @@ class SessionRecorder:
         self._depth_samples += isinstance(event, DepthSample)
 
     def set_stats(self, stats: SourceStats) -> None:
+        """Remember the receiver statistics saved when the recording closes."""
         self._stats = stats
 
     def __exit__(

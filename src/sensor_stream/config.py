@@ -1,3 +1,6 @@
+"""Receiver settings: transport, network ports, and the limits that protect it
+from oversized or stalled messages."""
+
 from dataclasses import dataclass
 from math import isfinite
 from typing import Literal

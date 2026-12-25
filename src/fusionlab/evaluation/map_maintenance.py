@@ -17,6 +17,7 @@ or changing the estimator:
 import json
 from pathlib import Path
 from statistics import median
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from fusionlab.vision.odometry.frame_result import (
@@ -47,17 +48,26 @@ ORB_TRACKING_STATES = (2, 5)
 GEOMETRIC_FAILURES = ("low_pnp_inlier_ratio", "too_few_pnp_inliers")
 
 
-def _median(values):
-    values = list(values)
-    return median(values) if values else None
+def _median(values: Iterable[float]) -> float | None:
+    """Median, or None for no values."""
+    items = list(values)
+    return median(items) if items else None
 
 
-def _percentile(values, fraction):
-    values = sorted(values)
-    return values[min(int(fraction * len(values)), len(values) - 1)] if values else None
+def _percentile(values: Iterable[float], fraction: float) -> float | None:
+    """Nearest-rank percentile (`fraction` in [0, 1]), or None for no values."""
+    items = sorted(values)
+    return items[min(int(fraction * len(items)), len(items) - 1)] if items else None
 
 
-def _mapped_fraction(result: FrameResult):
+def _frame_index(result: FrameResult) -> int:
+    """The run's frame index of a saved result (always present in poses.jsonl)."""
+    if result.frame_index is None:
+        raise ValueError("Saved VO result without a frame index")
+    return result.frame_index
+
+
+def _mapped_fraction(result: FrameResult) -> float | None:
     """Share of visible tracks that are mapped landmarks in this frame."""
     visible = result.diagnostics["visible_features"]
     return result.diagnostics["visible_landmarks"] / visible if visible else None
@@ -83,7 +93,8 @@ def loss_context(results: list[FrameResult]) -> dict[str, Any]:
     ]
     categories: dict[str, int] = {}
     for i in losses:
-        category = results[i].failure_category
+        # Every saved loss names its failed gate; "unknown" only guards the type.
+        category = results[i].failure_category or "unknown"
         categories[category] = categories.get(category, 0) + 1
     decline = {}
     for k in LOOKBACK_FRAMES:
@@ -163,7 +174,9 @@ def triangulation_totals(results: list[FrameResult]) -> dict[str, Any]:
     }
 
 
-def reference_ages(results: list[FrameResult], summary: dict[str, Any]):
+def reference_ages(
+    results: list[FrameResult], summary: dict[str, Any]
+) -> list[int | None] | None:
     """Processed frames since the reference keyframe was set, per frame, or None.
 
     Inference: with the baseline keyframe policy and no third-view validation,
@@ -194,7 +207,8 @@ def reference_ages(results: list[FrameResult], summary: dict[str, Any]):
     return ages
 
 
-def reference_age_summary(ages) -> dict[str, Any] | None:
+def reference_age_summary(ages: Sequence[int | None] | None) -> dict[str, Any] | None:
+    """Median and 90th-percentile reference age in frames, or None."""
     if ages is None:
         return None
     known = [a for a in ages if a is not None]
@@ -213,7 +227,7 @@ def available_parallax(
     """
     import numpy as np
 
-    by_frame = {r.frame_index: r for r in results}
+    by_frame = {_frame_index(r): r for r in results}
     processed = {index: n for n, index in enumerate(sorted(by_frame))}
     first: dict[tuple[int, int], tuple[int, Any]] = {}
     best: dict[tuple[int, int], float] = {}
@@ -291,7 +305,9 @@ def geometric_losses(results: list[FrameResult]) -> list[dict[str, Any]]:
     return rows
 
 
-def reference_tracker_overlap(results: list[FrameResult], states_csv: Path):
+def reference_tracker_overlap(
+    results: list[FrameResult], states_csv: Path
+) -> dict[str, Any]:
     """External tracker state (nearest source time) at each FusionLab loss."""
     import csv
     from bisect import bisect_left
@@ -463,7 +479,7 @@ def render_report(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _fmt(value):
+def _fmt(value: object) -> str:
     """Short numeric formatting for the Markdown report."""
     if value is None:
         return "–"

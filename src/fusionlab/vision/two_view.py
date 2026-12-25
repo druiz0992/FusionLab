@@ -1,10 +1,16 @@
 """Uncalibrated image-pair geometry. No metric motion or camera pose is inferred."""
 
+from __future__ import annotations
+
 import json
 from hashlib import sha256
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from fusionlab.vision.tracks import read_track_frame_pair
+
+if TYPE_CHECKING:
+    from fusionlab._typing import Array
 
 # Method caveats saved with every report (what the numbers do not show).
 TWO_VIEW_SCOPE = (
@@ -18,7 +24,9 @@ HOMOGRAPHY_WARNING = (
 )
 
 
-def estimate_geometry(points_a, points_b, *, threshold_px=1.5):
+def estimate_geometry(
+    points_a: Array, points_b: Array, *, threshold_px: float = 1.5
+) -> dict[str, Any]:
     """Fit x_b.T F x_a = 0 and report Sampson residuals in tracking pixels.
 
     RANSAC inliers are a consistency test, not independent ground truth. Planar
@@ -81,7 +89,7 @@ def estimate_geometry(points_a, points_b, *, threshold_px=1.5):
     }
 
 
-def _draw_lines(image, lines, points):
+def _draw_lines(image: Array, lines: Array, points: Array) -> None:
     """Clip homogeneous lines against image edges, including near-vertical lines."""
     import cv2
 
@@ -92,7 +100,7 @@ def _draw_lines(image, lines, points):
             (index * 139 + 100) % 256,
             (index * 47 + 150) % 256,
         )
-        intersections = []
+        intersections: list[tuple[float, float]] = []
         if abs(b) > 1e-12:
             intersections.extend((x, -(a * x + c) / b) for x in (0, width - 1))
         if abs(a) > 1e-12:
@@ -112,10 +120,10 @@ def analyze_pair(
     tracks: Path,
     output: Path,
     *,
-    frame_a=0,
-    frame_b=10,
-    display_rotation=90,
-):
+    frame_a: int = 0,
+    frame_b: int = 10,
+    display_rotation: int = 90,
+) -> dict[str, Any]:
     """Read shared track IDs and verify original image assets before rendering."""
     import cv2
     import numpy as np

@@ -1,3 +1,8 @@
+"""`sensor-stream` command line: receive, record, replay and inspect phone data.
+
+`listen` runs the Wi-Fi or USB receiver (optionally recording and previewing);
+the other commands read a saved capture folder."""
+
 import argparse
 import asyncio
 import json
@@ -99,6 +104,7 @@ async def _consume(
         print(f"Recording to {recorder.path.resolve()}", flush=True)
 
     async def report() -> None:
+        """Print receiver statistics to stderr once per second."""
         while True:
             await asyncio.sleep(1)
             print(
@@ -108,6 +114,7 @@ async def _consume(
             )
 
     async def consume() -> None:
+        """Hand each received event to the preview and the recorder, if any."""
         async for event in source.events():
             if preview and isinstance(event, CameraSample):
                 preview.submit(event)
@@ -168,6 +175,7 @@ def _positive_seconds(value: str) -> float:
 
 
 def main() -> None:
+    """Parse `sensor-stream` arguments and run the chosen command."""
     parser = argparse.ArgumentParser(
         description="Receive SensorStream IMU and GPS data without ROS2"
     )

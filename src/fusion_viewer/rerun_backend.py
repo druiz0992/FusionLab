@@ -1,7 +1,13 @@
 """Optional Rerun 0.39 backend. All SDK imports stay behind this boundary."""
 
 from pathlib import Path
+from typing import Any
+
 from .models import (
+    FrameSpec,
+    Message,
+    RunSpec,
+    SampleTime,
     ScalarSample,
     OrientationSample,
     ImageSample,
@@ -23,7 +29,7 @@ class RerunSink:
         output: Path | None = None,
         spawn: bool = False,
         layout_profile: str = "default",
-    ):
+    ) -> None:
         try:
             import rerun as rr
             import rerun.blueprint as rb
@@ -37,13 +43,14 @@ class RerunSink:
         self.layout_profile = layout_profile
         self.rr, self.np = rr, np
         self.stream = rr.RecordingStream("fusion-viewer")
-        self.last = {}
-        self.segments = {}
+        self.last: dict[Any, Any] = {}
+        self.segments: dict[Any, Any] = {}
         self.rb = rb
-        self.runs = []
-        self.localization_frames = set()
-        self.frame_units = {}
-        self.orientation_entities = set()
+        self.runs: list[str] = []
+        # (run, frame) pairs with 2-D localization content, and their units.
+        self.localization_frames: set[tuple[str, str]] = set()
+        self.frame_units: dict[tuple[str, str], str] = {}
+        self.orientation_entities: set[tuple[str, str]] = set()
         if output:
             output.parent.mkdir(parents=True, exist_ok=True)
             self.stream.save(output)
@@ -52,13 +59,14 @@ class RerunSink:
         if not output and not spawn:
             raise ValueError("Select an output recording or viewer window")
 
-    def _layout(self):
+    def _layout(self) -> Any:
         """Build explicit entity queries and isolate unrelated spatial frames."""
         rb = self.rb
 
         # Rerun queries select a literal subtree with a trailing /**.
         # Expand run IDs explicitly rather than using a wildcard mid-path.
-        def contents(group):
+        def contents(group: str) -> list[str]:
+            """Entity queries for `group` in every run."""
             return [f"/runs/{run}/{group}/**" for run in self.runs]
 
         localization = [
@@ -129,7 +137,8 @@ class RerunSink:
             auto_views=False,
         )
 
-    def register_run(self, run):
+    def register_run(self, run: RunSpec) -> None:
+        """Add the run to the layout and log its label as metadata."""
         self.runs.append(run.id)
         self.stream.send_blueprint(self._layout(), make_active=True, make_default=True)
         self.stream.log(
@@ -141,18 +150,21 @@ class RerunSink:
             static=True,
         )
 
-    def register_frame(self, run, frame):
+    def register_frame(self, run: str, frame: FrameSpec) -> None:
+        """Remember the frame's units and log its axes description."""
         self.frame_units[(run, frame.id)] = frame.units
         self.stream.log(
             f"metadata/{run}/{frame.id}", self.rr.TextDocument(frame.axes), static=True
         )
 
-    def _time(self, time):
+    def _time(self, time: SampleTime) -> None:
+        """Set Rerun's playback timeline to the sample time."""
         self.stream.set_time(
             "playback", duration=self.np.timedelta64(time.ticks_ns, "ns")
         )
 
-    def publish(self, run, message):
+    def publish(self, run: str, message: Message) -> None:
+        """Log one message as the matching Rerun entity."""
         rr = self.rr
         time = message.time
         if isinstance(message, OrientationSample):
@@ -169,10 +181,9 @@ class RerunSink:
             self.stream.log(f"runs/{run}", rr.Clear(recursive=True))
         self.segments[run] = time.segment_id
         path = f"runs/{run}/{message.entity_id}"
-        spatial = isinstance(message, (Map2D, Pose2D, Trajectory2D, Particles2D))
         # Put each metric frame in its own subtree so unrelated XY coordinates
         # appear in separate views instead of sharing a misleading origin.
-        if spatial:
+        if isinstance(message, (Map2D, Pose2D, Trajectory2D, Particles2D)):
             path = f"runs/{run}/localization/{message.frame_id}/{message.entity_id}"
             frame = (run, message.frame_id)
             if frame not in self.localization_frames:
@@ -312,8 +323,10 @@ class RerunSink:
             self.stream.log(f"runs/{run}", rr.Clear(recursive=True))
             self.stream.log("events", rr.TextLog(message.reason))
 
-    def flush(self):
+    def flush(self) -> None:
+        """Flush the recording stream."""
         self.stream.flush()
 
-    def close(self):
+    def close(self) -> None:
+        """Disconnect the recording stream."""
         self.stream.disconnect()

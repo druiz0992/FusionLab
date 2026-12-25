@@ -5,6 +5,7 @@ from collections import Counter
 from math import isfinite
 from pathlib import Path
 import json
+from typing import Any
 
 from .capture import load_capture
 from .depth import depth_values
@@ -22,10 +23,13 @@ DEPTH_ANALYSIS_INTERPRETATION = (
 def pair_frames(
     depth: list[dict], cameras: list[dict], tolerance_ms: float
 ) -> tuple[list[dict], int]:
+    """Match each depth frame to the nearest camera frame in its session.
+
+    Returns (pairs within `tolerance_ms`, number of depth frames left unmatched)."""
     if not isfinite(tolerance_ms) or tolerance_ms < 0:
         raise ValueError("Pairing tolerance must be finite and nonnegative")
     # Pair only within a connection session; source clocks may reset on reconnect.
-    groups = {}
+    groups: dict[str, list[dict[str, Any]]] = {}
     for camera in cameras:
         groups.setdefault(camera["session_id"], []).append(camera)
     for rows in groups.values():
@@ -68,6 +72,7 @@ def analyze(
     edge_threshold: float = 100.0,
     plots: bool = False,
 ) -> dict:
+    """Depth validity statistics and RGB-depth timing for a capture; saves a report."""
     try:
         import numpy as np
     except ImportError as exc:
@@ -85,8 +90,9 @@ def analyze(
     if not depth:
         raise ValueError("No depth frames in capture")
     pairs, unmatched = pair_frames(depth, cameras, tolerance_ms)
-    maps = {}
-    totals = Counter()
+    # Per stream layout: [zero-pixel counts, max-value counts, frames].
+    maps: dict[tuple[Any, ...], list[Any]] = {}
+    totals: Counter[str] = Counter()
     failures = []
     for e in depth:
         if e.get("file_check") != "ok" or e.get("depth_check") != "ok":
@@ -181,7 +187,15 @@ def analyze(
     return report
 
 
-def _plots(capture, output, maps, pairs, threshold):
+def _plots(
+    capture: Path,
+    output: Path,
+    maps: dict[tuple[Any, ...], list[Any]],
+    pairs: list[dict[str, Any]],
+    threshold: float,
+) -> list[dict[str, Any]]:
+    """Save per-pixel depth maps and edge overlays; return the sampled edge
+    checks (empty without RGB-depth pairs)."""
     import numpy as np
 
     try:

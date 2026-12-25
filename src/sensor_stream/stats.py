@@ -1,3 +1,6 @@
+"""Receiver counters (connections, bytes, samples, rates), shared as frozen
+snapshots."""
+
 from dataclasses import dataclass
 
 

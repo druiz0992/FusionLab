@@ -4,7 +4,10 @@ import json
 from hashlib import sha256
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any, Iterator
+
 from .models import (
+    Message,
     RunSpec,
     FrameSpec,
     SampleTime,
@@ -23,7 +26,7 @@ from .models import (
 class LogSink:
     """Write typed events to JSONL and deduplicate binary assets by SHA-256."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path) -> None:
         path.mkdir(parents=True, exist_ok=False)
         self.path = path
         # Sequence numbers preserve declaration/message order and detect missing rows.
@@ -33,7 +36,8 @@ class LogSink:
             json.dumps({"schema_version": 1, "status": "writing"})
         )
 
-    def write(self, type_name, run, payload):
+    def write(self, type_name: str, run: str, payload: dict[str, Any]) -> None:
+        """Append one numbered record; NaN and infinity are refused."""
         self.file.write(
             json.dumps(
                 {
@@ -49,13 +53,16 @@ class LogSink:
         )
         self.sequence += 1
 
-    def register_run(self, run):
+    def register_run(self, run: RunSpec) -> None:
+        """Record a run declaration."""
         self.write("RunSpec", run.id, asdict(run))
 
-    def register_frame(self, run, frame):
+    def register_frame(self, run: str, frame: FrameSpec) -> None:
+        """Record a frame declaration."""
         self.write("FrameSpec", run, asdict(frame))
 
-    def publish(self, run, message):
+    def publish(self, run: str, message: Message) -> None:
+        """Record a message; image and depth bytes go to a shared asset file."""
         data = asdict(message)
         if isinstance(message, (ImageSample, DepthSample)):
             raw = data.pop("data")
@@ -69,10 +76,12 @@ class LogSink:
             data["asset"] = {"path": relative, "sha256": digest, "size": len(raw)}
         self.write(type(message).__name__, run, data)
 
-    def flush(self):
+    def flush(self) -> None:
+        """Flush the events file."""
         self.file.flush()
 
-    def close(self):
+    def close(self) -> None:
+        """Close the events file and mark the manifest complete."""
         self.file.close()
         (self.path / "manifest.json").write_text(
             json.dumps(
@@ -81,7 +90,7 @@ class LogSink:
         )
 
 
-def read_log(path: Path):
+def read_log(path: Path) -> Iterator[tuple[str, RunSpec | FrameSpec | Message]]:
     """Yield typed records in sequence, verifying asset containment and hashes."""
     manifest = json.loads((path / "manifest.json").read_text())
     if manifest.get("schema_version") != 1:

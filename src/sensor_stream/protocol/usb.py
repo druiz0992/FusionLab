@@ -4,6 +4,8 @@ import asyncio
 import plistlib
 import socket
 from struct import Struct
+from typing import Any
+
 from .framing import ChunkParser
 from ..errors import ProtocolError, TransportError
 
@@ -13,7 +15,12 @@ PEER_HEADER = Struct("!IIII")
 LENGTH = Struct("!I")
 
 
-async def exchange(reader, writer, request: dict) -> dict:
+async def exchange(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    request: dict[str, Any],
+) -> dict[str, Any]:
+    """Send one usbmuxd plist request and return its plist reply."""
     payload = plistlib.dumps(
         {
             "ClientVersionString": "FusionLab",
@@ -34,7 +41,8 @@ async def exchange(reader, writer, request: dict) -> dict:
     return response
 
 
-async def list_devices(path="/var/run/usbmuxd") -> list[dict]:
+async def list_devices(path: str = "/var/run/usbmuxd") -> list[dict[str, Any]]:
+    """USB-connected devices that usbmuxd reports (other links are skipped)."""
     reader, writer = await asyncio.open_unix_connection(path)
     try:
         async with asyncio.timeout(5):
@@ -49,7 +57,14 @@ async def list_devices(path="/var/run/usbmuxd") -> list[dict]:
         await writer.wait_closed()
 
 
-async def connect_phone(port: int, udid: str | None = None, path="/var/run/usbmuxd"):
+async def connect_phone(
+    port: int, udid: str | None = None, path: str = "/var/run/usbmuxd"
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Open a stream to `port` on the one connected (or `udid`) iPhone.
+
+    Raises TransportError when no or several devices match, or the phone
+    refuses the port (SensorStream's USB mode is off).
+    """
     devices = await list_devices(path)
     if udid:
         devices = [
@@ -87,6 +102,7 @@ async def connect_phone(port: int, udid: str | None = None, path="/var/run/usbmu
 
 class UsbParser(ChunkParser):
     def feed(self, data: bytes, now: float) -> list[bytes]:
+        """Add received USB bytes; return every message they complete, in order."""
         self.check_timeout(now)
         self.buffer.extend(data)
         messages = []

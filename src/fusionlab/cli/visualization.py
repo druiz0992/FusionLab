@@ -2,9 +2,16 @@
 
 import argparse
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+from fusionlab.cli._common import Commands
+
+if TYPE_CHECKING:
+    from fusion_viewer.api import Sink
 
 
-def register(commands) -> None:
+def register(commands: Commands) -> None:
+    """Add this module's subcommands to `commands`."""
     visual = commands.add_parser(
         "visualize", help="Explore a recorded capture with the standalone Rerun viewer"
     )
@@ -33,7 +40,7 @@ def run_visualize(args: argparse.Namespace) -> None:
     if args.export_log:
         from fusion_viewer.recording import LogSink
 
-        sink = LogSink(args.export_log)
+        sink: Sink = LogSink(args.export_log)
     else:
         from fusion_viewer.rerun_backend import RerunSink
 
