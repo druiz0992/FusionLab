@@ -54,6 +54,12 @@ def register(commands: Commands) -> None:
     evaluate.add_argument("--groundtruth", type=Path, required=True)
     evaluate.add_argument("--output-dir", type=Path, required=True)
     evaluate.add_argument("--max-gap-ms", type=float, default=50.0)
+    evaluate.add_argument(
+        "--rpe-delta-s",
+        type=float,
+        default=1.0,
+        help="Relative pose error compares motion over this many seconds",
+    )
     evaluate.set_defaults(handler=run_evaluate_trajectory)
 
 
@@ -100,6 +106,10 @@ def run_evaluate_trajectory(args: argparse.Namespace) -> None:
     from fusionlab.evaluation.ground_truth import evaluate_run
 
     result = evaluate_run(
-        args.run_dir, args.groundtruth, args.output_dir, max_gap_ms=args.max_gap_ms
+        args.run_dir,
+        args.groundtruth,
+        args.output_dir,
+        max_gap_ms=args.max_gap_ms,
+        rpe_delta_s=args.rpe_delta_s,
     )
     print(json.dumps(result, indent=2))

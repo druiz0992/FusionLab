@@ -59,11 +59,20 @@ alignment is possible).
 - Fewer than three matches or collinear/stationary motion cannot constrain the
   alignment and are reported as unavailable. Frames without reference remain in
   continuity counts.
-- Rotation error inherits the alignment rotation, which is fitted to positions
-  only. On near-straight segments roll about the travel direction is weakly
-  constrained, so `rotation_rmse_deg` can mostly reflect that ambiguity: on the
-  synthetic parity sequence (2026-10-24) VO relative rotations were within about
-  1° of truth while the fitted alignment was 11.6° off, giving an 11.8° RMSE.
+- `rotation_rmse_deg` inherits the alignment rotation, which is fitted to
+  positions only. On near-straight segments roll about the travel direction is
+  weakly constrained, so it can mostly reflect that ambiguity: 11.8° on the
+  synthetic parity sequence, 23–29° on the quadlab flight. **Use the relative
+  pose error for rotation instead.**
+- **Relative pose error (RPE)** compares motion rather than position: each frame
+  with the first frame at least `--rpe-delta-s` later (default 1 s) in the same
+  segment. Rotation RPE is how far the estimated turn between the two frames is
+  from the true turn; it needs no alignment and no scale. Translation RPE
+  compares the movement seen from the first frame, at the segment's fitted scale
+  (so it borrows scale from ground truth), and only for aligned segments. Each
+  segment's `relative_pose_error` and the pooled one in `summary.json` give
+  RMSE, median and maximum. On the synthetic sequence the rotation RPE is 0.6°
+  where `rotation_rmse_deg` is 11.8° (2026-12-25).
 
 **These are per-segment consistency scores, not a whole-route drift score.**
 Alignment on short fragments can conceal failures. Always compare coverage,

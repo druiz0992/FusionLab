@@ -338,7 +338,8 @@ are compared).
 sequence or its `mav0/` folder.
 
 **`evaluate-trajectory RUN_DIR`**: `--groundtruth`, `--output-dir` (required),
-`--max-gap-ms` (largest ground-truth gap to interpolate) [50].
+`--max-gap-ms` (largest ground-truth gap to interpolate) [50], `--rpe-delta-s`
+(relative pose error compares motion over this many seconds) [1].
 
 ### `fusion-viewer`
 

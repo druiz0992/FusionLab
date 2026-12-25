@@ -10,6 +10,9 @@ Pipeline:
    scale, rotation, translation) per segment, because each monocular segment
    has its own arbitrary frame and scale.
 4. Report aligned position and rotation errors, coverage and continuity.
+5. Report the relative pose error (RPE, relative_pose_error.py): how well each
+   segment's motion over `rpe_delta_s` matches, in rotation (no alignment
+   needed) and, for aligned segments, translation (at the fitted scale).
 
 Frames: the reference gives T_world_body (4×4); the camera pose is
 T_world_camera = T_world_body T_body_camera. VO saves world-to-camera [R | t]
@@ -25,6 +28,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from fusionlab.evaluation.relative_pose_error import (
+    PairErrors,
+    pooled,
+    relative_pose_errors,
+)
+
 if TYPE_CHECKING:
     from fusionlab._typing import Array
 
@@ -33,7 +42,8 @@ TRAJECTORY_SCORE_LIMITS = (
     "Per-segment fit measures local consistency, not whole-route drift or metric "
     "scale recovery. Short segments may fit well despite fragmentation. No "
     "extrapolation across missing ground truth. Frame fractions describe processed "
-    "frames, not time coverage."
+    "frames, not time coverage. RPE translation uses each segment's fitted scale, "
+    "which comes from ground truth; RPE rotation needs no alignment or scale."
 )
 ALIGNMENT_DESCRIPTION = (
     "Independent positive-scale Sim(3) per segment; fitted on scored samples"
@@ -180,8 +190,12 @@ def evaluate_run(
     output: Path | str,
     *,
     max_gap_ms: float = 50.0,
+    rpe_delta_s: float = 1.0,
 ) -> dict[str, Any]:
     """Score a saved VO run against reference poses, one alignment per segment.
+
+    RPE pairs each frame with the first frame at least `rpe_delta_s` later in
+    the same segment.
 
     Writes `summary.json`, `aligned.jsonl`, `report.md` and, when any segment
     aligns, `trajectory.svg` into the new directory `output`. Returns the summary.
@@ -192,16 +206,20 @@ def evaluate_run(
 
     if not np.isfinite(max_gap_ms) or max_gap_ms <= 0:
         raise ValueError("max_gap_ms must be positive and finite")
+    if not np.isfinite(rpe_delta_s) or rpe_delta_s <= 0:
+        raise ValueError("rpe_delta_s must be positive and finite")
     run_dir, groundtruth, output = map(Path, (run_dir, groundtruth, output))
     reference = ReferenceTrajectory.from_json(json.loads(groundtruth.read_text()))
     rows = _read_poses(run_dir / "poses.jsonl")
     association = _associate(rows, reference, max_gap_ms * 1e6)
     segments: list[dict[str, Any]] = []
     plot_rows: list[dict[str, Any]] = []
+    motion_errors: list[PairErrors] = []
     for segment, samples in association.segments.items():
-        record, aligned_rows = _score_segment(segment, samples)
+        record, aligned_rows, errors = _score_segment(segment, samples, rpe_delta_s)
         segments.append(record)
         plot_rows += aligned_rows
+        motion_errors.append(errors)
     summary = {
         "run": str(run_dir.resolve()),
         "groundtruth": str(groundtruth.resolve()),
@@ -209,6 +227,7 @@ def evaluate_run(
         **_coverage(association, len(rows)),
         "max_reference_gap_ms": max_gap_ms,
         "segments": segments,
+        "relative_pose_error": pooled(motion_errors, rpe_delta_s).summary(),
         "alignment": ALIGNMENT_DESCRIPTION,
         "limits": TRAJECTORY_SCORE_LIMITS,
     }
@@ -265,12 +284,13 @@ def _coverage(association: _Association, processed: int) -> dict[str, Any]:
 
 
 def _score_segment(
-    segment: int, samples: list[_MatchedFrame]
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Fit this segment's Sim(3) and measure errors after alignment.
+    segment: int, samples: list[_MatchedFrame], rpe_delta_s: float
+) -> tuple[dict[str, Any], list[dict[str, Any]], PairErrors]:
+    """Fit this segment's Sim(3), measure errors after alignment, and its RPE.
 
-    Returns the segment record and its per-frame `aligned.jsonl` rows; a
-    segment that cannot be aligned is reported with the reason and no rows.
+    Returns the segment record, its per-frame `aligned.jsonl` rows and its RPE
+    pairs; a segment that cannot be aligned is reported with the reason, no
+    rows, and rotation RPE only.
     """
     import numpy as np
 
@@ -286,20 +306,24 @@ def _score_segment(
         alignment = similarity_alignment(estimated, reference)
     except ValueError as exc:
         record.update(alignment_status="unavailable", reason=str(exc))
-        return record, []
+        errors = _segment_rpe(samples, rpe_delta_s, scale=None)
+        record["relative_pose_error"] = errors.summary()
+        return record, [], errors
     aligned = alignment.apply(estimated)
-    errors = np.linalg.norm(aligned - reference, axis=1)
+    errors_m = np.linalg.norm(aligned - reference, axis=1)
     angles = _rotation_errors_deg(samples, alignment.rotation)
     record.update(
         alignment_status="aligned",
         scale=alignment.scale,
         rotation=alignment.rotation.tolist(),
         translation=alignment.translation.tolist(),
-        position_rmse_m=float(np.sqrt(np.mean(errors**2))),
-        position_median_m=float(np.median(errors)),
-        position_max_m=float(errors.max()),
+        position_rmse_m=float(np.sqrt(np.mean(errors_m**2))),
+        position_median_m=float(np.median(errors_m)),
+        position_max_m=float(errors_m.max()),
         rotation_rmse_deg=float(np.sqrt(np.mean(np.square(angles)))),
     )
+    errors = _segment_rpe(samples, rpe_delta_s, scale=alignment.scale)
+    record["relative_pose_error"] = errors.summary()
     rows = [
         {
             "source_time_ns": sample.row["source_time_ns"],
@@ -308,9 +332,25 @@ def _score_segment(
             "reference": sample.reference[:3, 3].tolist(),
             "position_error_m": float(error),
         }
-        for sample, position, error in zip(samples, aligned, errors)
+        for sample, position, error in zip(samples, aligned, errors_m)
     ]
-    return record, rows
+    return record, rows, errors
+
+
+def _segment_rpe(
+    samples: list[_MatchedFrame], delta_s: float, *, scale: float | None
+) -> PairErrors:
+    """RPE pairs of one segment's matched frames (source time order)."""
+    import numpy as np
+
+    return relative_pose_errors(
+        np.asarray([s.row["source_time_ns"] for s in samples]) / 1e9,
+        np.asarray([s.row["world_to_camera"] for s in samples], dtype=float)[:, :, :3],
+        np.asarray([s.row["camera_center_arbitrary"] for s in samples], dtype=float),
+        np.asarray([s.reference for s in samples]),
+        delta_s=delta_s,
+        scale=scale,
+    )
 
 
 def _rotation_errors_deg(
@@ -371,9 +411,10 @@ def _report_lines(summary: dict[str, Any]) -> list[str]:
         "",
         f"Tracked: {summary['tracked_frames']}/{summary['processed_frames']} processed frames. Matched tracking: {summary['matched_tracking_frames']}/{summary['reference_available_frames']} reference-eligible frames.",
         f"Tracking losses: {continuity['tracking_losses']}. Segments: {continuity['segments']}.",
+        _rpe_line(summary["relative_pose_error"]),
         "",
-        "| Segment | Matched frames | Span (s) | Aligned position RMSE (m) |",
-        "| --- | ---: | ---: | ---: |",
+        "| Segment | Matched frames | Span (s) | Aligned position RMSE (m) | RPE rotation median (°) | RPE translation median (m) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in summary["segments"]:
         value = (
@@ -381,10 +422,31 @@ def _report_lines(summary: dict[str, Any]) -> list[str]:
             if s["alignment_status"] == "aligned"
             else s["reason"]
         )
+        rpe = s["relative_pose_error"]
         lines.append(
-            f"| {s['segment']} | {s['matched_frames']} | {s['span_s']:.3f} | {value} |"
+            f"| {s['segment']} | {s['matched_frames']} | {s['span_s']:.3f} | {value} "
+            f"| {_median_text(rpe['rotation_deg'], 2)} "
+            f"| {_median_text(rpe['translation_m'], 4)} |"
         )
     return lines
+
+
+def _median_text(statistics: dict[str, float] | None, digits: int) -> str:
+    """A statistic's median for the report, or a dash when there is none."""
+    return "–" if statistics is None else f"{statistics['median']:.{digits}f}"
+
+
+def _rpe_line(rpe: dict[str, Any]) -> str:
+    """One sentence with the pooled RPE of all segments."""
+    if not rpe["pairs"]:
+        return f"Relative pose error: no frame pairs {rpe['delta_s']:g} s apart."
+    text = (
+        f"Relative pose error over {rpe['delta_s']:g} s ({rpe['pairs']} frame pairs): "
+        f"rotation median {rpe['rotation_deg']['median']:.2f}°"
+    )
+    if rpe["translation_m"] is not None:
+        text += f", translation median {rpe['translation_m']['median']:.4f} m"
+    return text + "."
 
 
 def _plot_trajectories(

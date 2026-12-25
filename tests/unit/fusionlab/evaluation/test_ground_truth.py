@@ -177,3 +177,10 @@ class GroundTruthTests(unittest.TestCase):
         self.assertIn("three", segment["reason"])
         self.assertEqual(result["matched_tracking_fraction_of_reference_frames"], 1.0)
         self.assertIn("| 1 | 1 | 0.000 |", report)
+        # One frame has no pair one second later; an unaligned segment never
+        # gets translation RPE, because that needs the fitted scale.
+        rpe = segment["relative_pose_error"]
+        self.assertEqual((rpe["pairs"], rpe["translation_m"]), (0, None))
+        self.assertIn("no frame pairs 1 s apart", report)
+        with self.assertRaisesRegex(ValueError, "rpe_delta_s"):
+            evaluate_run(root / "run", truth, root / "other", rpe_delta_s=0.0)

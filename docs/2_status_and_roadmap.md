@@ -131,10 +131,10 @@ receiver was checked over local TCP only, not with a live phone. Next actions:
    inspection summaries and CLI parsers (`sensor_stream/cli.main`,
    `depth_analysis.analyze`, `capture._plot_non_depth`, `calibrate`).
 2. Then item 2 below: per-track triangulation as an opt-in landmark variant.
-3. Decide whether to change the trajectory rotation metric: it inherits a
-   position-fitted alignment rotation that is weakly constrained on straight
-   segments ([benchmarking](7_benchmarking.md#evaluate)). Candidates: relative
-   rotation errors, or fitting the alignment rotation to orientations as well.
+
+The misleading trajectory rotation score is resolved (2026-12-25):
+`evaluate-trajectory` now reports the relative pose error, whose rotation part
+needs no alignment ([benchmarking](7_benchmarking.md#evaluate)).
 
 **Unfinished (2026-10-18): real EuRoC benchmark run.** EuRoC cam0 import and
 timestamp-associated ground-truth evaluation are implemented and tested on

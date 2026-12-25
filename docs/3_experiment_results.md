@@ -162,6 +162,12 @@ pinhole camera at 10 Hz, perfect calibration and no image effects.
 | ---: | ---: | ---: | --- |
 | 201 | 181 (90%) | 3 | 1.9 s, 0.10 m; 4.2 s, 0.06 m; 11.7 s, 0.49 m |
 
+Relative pose error over 1 s (151 pairs): rotation median 0.80°, translation
+median 0.16 m at the fitted scale. Per segment the rotation median is 3.76°,
+0.32° and 1.16°: the short first segment turns worst. The position-fitted
+rotation score gave 23–29° for the same segments, which is the alignment
+ambiguity, not the estimate ([evaluate](7_benchmarking.md#evaluate)).
+
 Even on clean, perfectly calibrated images, tracking breaks three times in
 20 s, so the losses on the phone walks are not only caused by blur or
 calibration. One run, simulated scene: development evidence, not validation.
