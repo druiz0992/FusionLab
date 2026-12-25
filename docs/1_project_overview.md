@@ -1,6 +1,6 @@
 # 1. Project overview and architecture
 
-Updated 2026-10-21. This describes what FusionLab is for and how the implemented
+Updated 2026-12-25. This describes what FusionLab is for and how the implemented
 code is organized. Current quality and priorities are in
 [2. Status and roadmap](2_status_and_roadmap.md); commands are in the
 [README](../README.md).
@@ -29,6 +29,57 @@ particle filtering are all in scope.
   serve verification rather than replace the real-world objective.
 
 These are goals, not claims that all infrastructure exists.
+
+## Words used in these docs
+
+All the docs use these words in this sense. Numbers are FusionLab's defaults.
+
+**Images and tracks**
+
+| Word | Meaning |
+| --- | --- |
+| Feature | A small, distinctive image patch, usually a corner. A plain wall has few. |
+| Track | One feature followed from frame to frame. Its ID stays the same while it is followed and is never reused. |
+| Ray | Where a track points, after removing lens distortion: the direction (x, y, 1) from the camera. |
+| Stride | Use every n-th frame. Stride 5 on a 30 FPS phone video uses 6 frames per second. |
+
+**Camera motion and the map**
+
+| Word | Meaning |
+| --- | --- |
+| Monocular VO | Visual odometry with one camera: working out how the camera moved from its images alone. One camera cannot see distances, so lengths have an unknown scale. |
+| Pose | Where the camera is and which way it points. FusionLab stores the world-to-camera transform: `X_camera = R X_world + t`. |
+| Landmark | A 3-D point worked out from two or more views of one track. |
+| Triangulation | Working out a landmark from two views: where the two rays cross. |
+| Parallax (triangulation angle) | The angle between the two rays to a landmark. Under about 2° the rays are nearly parallel and the point's distance is very uncertain. FusionLab refuses angles under 1°. |
+| Keyframe (reference) | The earlier view new landmarks are triangulated against. |
+| Map | The landmarks of the current segment. *Mapped* landmarks are used to find the pose; *pending* ones wait for a third view to confirm them (validation policies only). |
+| PnP | Perspective-n-Point: finding the camera pose from mapped landmarks and where they appear in the image. RANSAC tries many small subsets and keeps the pose most points agree with. |
+| Reprojection error | How far (in pixels) a landmark appears from where the pose says it should be. |
+| Inlier, support | A landmark whose reprojection error is at most 3 px. |
+| Support gates | The pose is accepted only with at least 20 inliers that are also at least half of the visible mapped landmarks. |
+| Bundle adjustment (BA) | Moving recent poses and their landmarks together so every observation fits better. FusionLab only does it locally, over the last five frames. |
+
+**When tracking fails**
+
+| Word | Meaning |
+| --- | --- |
+| Tracking loss | A frame whose pose failed the support gates. The map is thrown away and VO starts again. |
+| Segment | The frames between two losses. Each segment has its own origin and its own scale, so segments can't be joined or compared in metres. |
+| Failure category | Which gate failed at a loss: `too_few_visible_landmarks` (the camera sees under 20 mapped landmarks), `pnp_solver_failed`, `too_few_pnp_inliers` (under 20 agree with the pose), or `low_pnp_inlier_ratio` (enough agree, but less than half). It names the gate, not the cause. |
+| Map starvation | The map runs out of usable landmarks faster than new ones are added, until a loss. |
+
+**Diagnostics and scores**
+
+| Word | Meaning |
+| --- | --- |
+| Constant velocity (CV) | A guess for the next pose: keep moving as between the last two poses. Used only to compare with the visual pose. |
+| Innovation | How far the visual pose is from the CV guess. A large innovation is worth inspecting, not proof of an error. |
+| Ground truth | The true trajectory, from another source (a dataset, or a simulator). |
+| Alignment, RMSE | Before scoring, each segment is shifted, rotated and scaled to fit the ground truth best; RMSE is the typical remaining position error. It measures shape within a segment, not drift over the whole route. |
+| EuRoC | The folder layout of ETH's EuRoC drone datasets, with images, IMU and ground truth. FusionLab can import it. |
+| ORB-SLAM3 | A well-known external SLAM system, run only for comparison. |
+| `.rrd` | A Rerun recording file. |
 
 ## Package boundaries
 

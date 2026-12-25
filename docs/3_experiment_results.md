@@ -1,6 +1,6 @@
 # 3. Experiment results
 
-Updated 2026-10-18. Main development sequence: one 85-second walking capture.
+Updated 2026-12-25. Main development sequence: one 85-second walking capture.
 The original-walk table uses the same tracks/calibration, stride five and seed zero.
 The separate recapture experiments below state their own frame selection.
 This is development evidence, not independent validation or trajectory ground truth.
@@ -23,21 +23,33 @@ No experimental variant has been promoted to CLI default.
 
 ## What the diagnostics say
 
-- Baseline losses: 33 low PnP-inlier-ratio failures, seven insufficient-inlier-count
-  failures and ten insufficient-visible-landmark failures. These are failed gates,
-  not established root causes.
-- 73% of baseline admitted landmarks had under 2° triangulation angle. The keyframe
-  experiment lowered this to 56%, but survival-triggered refreshes still dominated.
-- Local BA accepted 35/130 attempts; 94 were rejected for worsening current-map
-  support despite improving selected-window cost. Keep that guard.
-- Latest BA diagnostics reproduced all 513 saved states. CV was available at 415
-  frames and gyro integration at 435 intervals under clock-alignment assumptions.
-- CV did not satisfy the geometric gates at any of 23 tracking losses where it
-  was available. Visual fit beating CV is partly expected: the map was visual.
-- Median visual/gyro rotation-magnitude disagreement was 0.47°. This does not
-  establish axis alignment or prove the visual trajectory correct.
-- Large normalized translation innovations near stops can coexist with broad,
-  strong visual support. Do not turn a ratio into an automatic rejection gate.
+These are from the original walk at stride five. The words are explained in
+[words used in these docs](1_project_overview.md#words-used-in-these-docs).
+
+- **Why tracking was lost (baseline, 50 losses).** In 33, the pose agreed with
+  too small a share of the visible map (`low_pnp_inlier_ratio`); in 7, with too
+  few landmarks overall (`too_few_pnp_inliers`); in 10, the camera saw fewer than
+  20 mapped landmarks (`too_few_visible_landmarks`). These name the gate that
+  failed, not the cause.
+- **Landmarks were made from nearly parallel rays.** 73% of new landmarks had a
+  triangulation angle under 2°, so their distances were uncertain. Parallax
+  keyframes lowered this to 56%, but the keyframe was still mostly moved because
+  tracks were running out, not because there was enough parallax.
+- **Bundle adjustment rarely helped the current frame.** It was kept in 35 of
+  130 attempts. 94 were refused because, although the window fitted better, the
+  current frame fitted its whole map worse. Keep that guard.
+- **The diagnostics reproduce the run.** Re-running the estimator gave all 513
+  saved poses again. A constant-velocity guess was possible at 415 frames, and
+  the gyro could be integrated over 435 intervals (assuming aligned clocks).
+- **A constant-velocity guess would not have saved a loss.** At none of the 23
+  losses where it was available did it pass the support gates. The visual pose
+  fitting better is partly expected, because the map was built from the images.
+- **The camera's turning matches the gyro's.** The median difference in rotation
+  angle was 0.47°. This compares angles only, not axes, and does not prove the
+  visual trajectory right.
+- **A big jump near a stop is not always wrong.** Large differences from the
+  constant-velocity guess near stops can happen while many landmarks support the
+  pose. Don't turn such a ratio into an automatic rejection rule.
 
 ## Established monocular reference on the walking capture
 
@@ -105,27 +117,27 @@ The original walk's full-rate FusionLab runs were new. Development data only.
 
 What the diagnostics show (medians per frame unless stated):
 
-- **The frontend is not starving.** About 400 tracks are visible at nearly every
-  loss (lowest 91, original walk); only 3–9% of them are mapped then, and 27–37%
-  while tracking.
-- **Baseline keyframes triangulate over almost no baseline at full rate.** The
-  reference moves whenever a frame adds a landmark, so it is 1–2 frames old;
-  90–93% of candidates fail the 1° parallax gate and 88–89% of admitted angles
-  are below 2°. Stride five hides this by spanning five camera frames.
-- **Usable parallax is left unused.** On the textured walk 256 visible tracks
-  already have ≥ 2° against their own first observation while 109 are mapped;
-  40% of tracks reach 2° (typically within 4 frames). The original walk offers
-  far less (12% of tracks), consistent with most of its losses also being ORB
-  losses.
-- **Losses are mostly map starvation.** At full rate 16–18 of 19–22 losses are
-  too few visible mapped landmarks, with the count collapsing over 5–10 frames
-  while about 300 candidates per frame are rejected for parallax.
-- **Older narrow-baseline landmarks drift.** At 13/14 stride-five geometric losses
-  on the textured walk, older landmarks fit the candidate pose much worse than
-  recent ones (typically 4–14 px, up to 100 px, versus 1–4 px).
-- **Hard windows cause reinitialization loops.** Nine single-frame segments on
-  the textured walk sit in 52.6–55.6 s, ORB's one "recently lost" window; the
-  keyframe policy does not change them.
+- **Enough features are followed; few become landmarks.** About 400 tracks are
+  visible at nearly every loss (lowest 91, original walk). Only 3–9% of them are
+  mapped at the loss, and 27–37% while tracking.
+- **At full rate, baseline keyframes are too close together.** The keyframe moves
+  whenever a frame adds a landmark, so it is only 1–2 frames old. Between such
+  close frames the rays are nearly parallel: 90–93% of candidates are refused
+  for an angle under 1°, and 88–89% of those admitted are under 2°. Stride five
+  hides this, because one step spans five camera frames.
+- **Usable angles are left unused.** On the textured walk, 256 visible tracks
+  already reach 2° against their own first view while only 109 are mapped; 40%
+  of tracks reach 2°, usually within 4 frames. The original walk offers much
+  less (12%), which fits with most of its losses also being ORB-SLAM3 losses.
+- **Most losses are map starvation.** At full rate, 16–18 of 19–22 losses are
+  too few visible mapped landmarks. That count collapses over 5–10 frames while
+  about 300 candidates per frame are refused for too small an angle.
+- **Older landmarks made from close views drift.** At 13 of 14 geometric losses
+  (textured walk, stride five), older landmarks fit the candidate pose much
+  worse than recent ones: typically 4–14 px, up to 100 px, against 1–4 px.
+- **Hard stretches cause repeated restarts.** Nine one-frame segments on the
+  textured walk fall in 52.6–55.6 s, the one window where ORB-SLAM3 also reports
+  "recently lost"; the keyframe policy does not change them.
 
 **Parallax keyframes at full rate** (an existing variant, previously tested only at
 stride five) reduce losses on both walks (22→15, 19→12), remove the geometric-loss
@@ -136,6 +148,26 @@ default.** Angles use the runs' own estimated rotations (gyro agreement about
 0.5°). Reports: [textured](../data/sessions/walking_textured/20261018T131057.054271Z-8e72c47e/analysis/comparisons/map_maintenance/README.md),
 [original](../data/sessions/walking/20261017T183215.982977Z-45b7f9c2/analysis/comparisons/map_maintenance/README.md).
 
+## Simulated drone flight (quadlab)
+
+First run on simulated data with exact ground truth, 2026-12-25. quadlab (the
+drone simulator next to this project) flew its 20 s `square` mission through
+`worlds/textured_yard.json` (brick walls, a speckled floor) with a 320 × 240
+pinhole camera at 10 Hz, perfect calibration and no image effects.
+`robotlab-export-euroc` wrote it as a EuRoC sequence, and FusionLab ran
+`import-euroc` → `track-features --display-rotation 0` → `visual-odometry
+--stride 1 --seed 0` (baseline policies) → `evaluate-trajectory`.
+
+| Frames | Tracked | Losses | Segments (span, RMSE after alignment) |
+| ---: | ---: | ---: | --- |
+| 201 | 181 (90%) | 3 | 1.9 s, 0.10 m; 4.2 s, 0.06 m; 11.7 s, 0.49 m |
+
+Even on clean, perfectly calibrated images, tracking breaks three times in
+20 s, so the losses on the phone walks are not only caused by blur or
+calibration. One run, simulated scene: development evidence, not validation.
+How to make such sequences: [benchmarking](7_benchmarking.md#simulated-sequences-from-quadlab).
+
+## Where to inspect the evidence
 ## Where to inspect the evidence
 
 Subsequent inspection found nearly featureless walls at several ORB loss windows

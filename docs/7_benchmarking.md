@@ -1,6 +1,6 @@
 # 7. Benchmarking and evaluation
 
-Updated 2026-10-24. Benchmarks distinguish estimator problems from phone
+Updated 2026-12-25. Benchmarks distinguish estimator problems from phone
 calibration/capture uncertainty. Commands are in the
 [README](../README.md#score-against-real-ground-truth-euroc); results belong in
 [3. Experiment results](3_experiment_results.md).
@@ -71,6 +71,34 @@ segment lengths and resets alongside error. Frame coverage is measured over
 processed frames, not continuous time. Recovered alignment scale is supplied by
 ground truth; it is not metric scale estimated by monocular VO.
 
+## Simulated sequences from quadlab
+
+quadlab, the drone simulator beside this project (`../quadlab`), can fly a
+mission with a rendered camera and write it as a EuRoC sequence. Unlike a phone
+walk, it has exact ground truth, an exact calibration, and image effects you
+switch on one at a time (blur, rolling shutter, noise, lens distortion). That
+makes it the place to find out *what* breaks tracking.
+
+```bash
+# In ../quadlab: fly 20 s through a textured scene and record every sensor
+robotlab --headless --render-sensors --control-mode rotor-thrust \
+  --scene worlds/textured_yard.json --drone configs/missions/square.json \
+  --drone configs/algorithms/record_all.json --duration 20 --output outputs/vo-rec
+robotlab-export-euroc outputs/vo-rec --output outputs/vo-euroc
+# Here: import, then track, run VO and evaluate as for any EuRoC sequence
+fusionlab import-euroc ../quadlab/outputs/vo-euroc --output-dir data/benchmarks/quadlab/square/capture
+```
+
+Then follow [Run](#run) and [Evaluate](#evaluate) with that capture. Good to know:
+
+- Pick a scene with texture; plain-coloured walls give the tracker nothing to follow.
+- quadlab writes what EuRoC cannot hold (camera latency, exposure, rolling
+  shutter) to `mav0/robotlab.json`; FusionLab does not read it.
+- The camera is 320 × 240 at 10 Hz by default: much smaller and slower than the phone's.
+- quadlab's docs: `docs/7_experiments.md#export-for-visual-odometry-euroc` there.
+
+The first result is in [experiment results](3_experiment_results.md#simulated-drone-flight-quadlab).
+
 ## ORB-SLAM3 reference
 
 The [external ORB-SLAM3 driver](../benchmarks/orbslam3/README.md) documents its
@@ -88,7 +116,8 @@ settings; do not compare monocular VO against stereo or inertial estimation.
 
 ## Validation status
 
-Importer/evaluator tests use generated fixtures with known transforms, timestamps,
-scale and missing-reference cases. They do not establish real EuRoC performance.
-The first real MH_01_easy run is pending dataset access; see
+Importer and evaluator tests use generated fixtures with known transforms,
+timestamps, scale and missing-reference cases. The full chain has also run on
+one simulated quadlab flight (above). Neither establishes real EuRoC
+performance: the first real MH_01_easy run is pending dataset access; see
 [next work](2_status_and_roadmap.md#next-work).

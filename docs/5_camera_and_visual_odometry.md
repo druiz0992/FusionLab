@@ -1,6 +1,6 @@
 # 5. Camera calibration, feature tracking and visual odometry
 
-Updated 2026-10-21. This describes the camera-only pipeline in processing order:
+Updated 2026-12-25. This describes the camera-only pipeline in processing order:
 calibration, feature tracking, then the monocular VO estimator and its
 diagnostics. Commands and options are in the [README](../README.md#3-calibrate-the-camera-once-per-camera-setup);
 measured outcomes are in [3. Experiment results](3_experiment_results.md).
@@ -138,31 +138,59 @@ The output is a set of image correspondences, not a camera trajectory. Objects,
 lighting changes, blur and occlusion all affect tracks; high track counts alone
 do not prove accurate localization.
 
-## Monocular visual odometry pipeline
+## How the visual odometry works
 
-1. Shi–Tomasi corners and pyramidal LK tracking (above). Persistent IDs are image
-   tracks, not globally recognized landmarks.
-2. Load explicitly selected RGB calibration. Scale intrinsics to tracking pixels
-   and remove distortion; display rotation never changes estimator coordinates.
-3. Bootstrap from an essential-matrix pose and triangulate landmarks. Initial
-   camera axes define each segment; bootstrap translation has unit arbitrary length.
-4. Estimate subsequent world-to-camera poses with PnP/RANSAC against the map.
-   Default acceptance requires 20 inliers and 50% support at 3 tracking pixels.
-5. Optional pose-acceptance, keyframe, landmark-validation/refinement and bounded
-   local-BA variants can be compared independently. Defaults remain baseline.
-6. On tracking loss, reinitialize a separate segment. There is no relocalization,
-   scale joining, loop closure or full-route reconstruction.
+Visual odometry (VO) works out how the camera moved using only its images. It
+builds a small 3-D map of points as it goes, and finds each new camera pose
+against that map. The words are explained in
+[words used in these docs](1_project_overview.md#words-used-in-these-docs).
 
-World-to-camera transforms satisfy `X_camera = R X_world + t`; camera center is
-`-R.T t`. Camera axes follow original pixels: +X right, +Y down, +Z forward.
-The viewer shows an initial-camera XZ projection, not a gravity-aligned floor plan.
-Each segment has its own unknown scale. Pixel residuals use the mean tracking
-focal length to express normalized-coordinate errors approximately in pixels.
+**Example.** You walk forward with the phone.
 
-`MonocularOdometry.process` returns a `FrameResult`
-(`fusionlab.vision.odometry.frame_result`): status, segment, timing and pose are
-typed fields; PnP, triangulation, keyframe and BA details are in its ordered
-`diagnostics` dict. Each `poses.jsonl` row is its flat `to_json()` form.
+1. **Start a segment (bootstrap).** Frames 1 and 2 share 300 tracks. From how
+   those tracks moved, VO works out the camera's rotation and the *direction* of
+   its movement (the essential matrix). It cannot know the distance, so it calls
+   that first step "1 unit". The rays from both frames are then crossed to make
+   about 150 landmarks. Frame 1's camera is the segment's origin.
+2. **Track (PnP).** In frame 3 the camera sees 140 of those landmarks. VO finds
+   the pose that makes them appear where they are seen. 120 fit within 3 px:
+   that is more than 20 and more than half, so the pose is accepted.
+3. **Grow the map.** Tracks seen in both the keyframe and frame 3 that are not
+   landmarks yet are triangulated. Only points whose rays meet at 1° or more,
+   and that fit both views within 2 px, are kept. The keyframe moves on once it
+   has added landmarks.
+4. **Lose tracking.** Later the camera turns towards a plain wall. Only 15
+   mapped landmarks are visible: the support gates fail
+   (`too_few_visible_landmarks`). VO throws the map away and starts a new
+   segment from the next frames, with a new origin and a new, unrelated scale.
+
+So the output is a list of segments. Within one segment, poses are consistent
+but in arbitrary units; between segments nothing is known. FusionLab never
+joins segments or calls their units metres.
+
+**In more detail:**
+
+- Tracks come from the feature tracker (above). Their IDs follow image patches;
+  they are not recognized objects.
+- The selected calibration is scaled to tracking pixels and lens distortion is
+  removed. Display rotation never changes the estimator's coordinates.
+- Poses are world-to-camera: `X_camera = R X_world + t`; the camera centre is
+  `-R.T t`. Camera axes: +X right, +Y down, +Z forward. The viewer shows the
+  segment's first camera from above (its XZ plane), not a gravity-aligned floor plan.
+- Pixel errors are measured in undistorted coordinates and converted to
+  approximate pixels with the mean tracking focal length.
+- There is no relocalization, loop closure or joining of segments.
+
+**In the code** (`fusionlab/vision/odometry/`): `MonocularOdometry.process`
+runs the four steps for one frame and returns a `FrameResult`
+(`frame_result.py`): status, segment, times and pose are typed fields; the
+details of PnP, triangulation, keyframes and BA are in its ordered
+`diagnostics` dict, and each `poses.jsonl` row is its flat `to_json()` form.
+The segment's landmarks and their rules live in `LandmarkMap`
+(`landmark_map.py`), the bundle-adjustment window in `LocalBundleWindow`
+(`bundle_window.py`), and the acceptance rule in `pnp.passes_support_gates`.
+`fusionlab/pipelines/visual_odometry.py` runs VO over a whole `tracks.jsonl` and
+writes the reports.
 
 ### Experimental policy variants
 
@@ -188,28 +216,39 @@ share the same tracks.
 
 ### Optional local bundle adjustment
 
-The implementation jointly refines up to 80 landmarks and variable poses in a
-five-frame window, attempted every third processed frame. Two complete anchor
-poses remain fixed to remove local frame/scale freedom; their errors are retained.
-Sparse least squares uses soft-L1 loss, a 25-evaluation budget, positive-depth
-checks and a current full-map support guard. A cost-decreasing bounded step can
-be accepted before convergence; the report distinguishes this.
+Bundle adjustment (`--bundle-adjustment`) moves the last few poses and their
+landmarks together so that every observation fits better.
 
-Historical online output poses are not rewritten when old window poses change.
-Window corrections are logged, and internal references/observations are
-synchronized. This is not a full smoother with marginalization. Most
-selected-window updates still fail the current-map guard.
+- **What:** up to 80 landmarks, each seen in at least 3 of the last 5 frames.
+  The two oldest poses in the window stay fixed, so the window cannot shift,
+  turn or change scale as a whole.
+- **When:** every third frame, once the window has at least 4 frames.
+- **How:** sparse least squares with a soft-L1 loss (large errors count less),
+  at most 25 evaluations, and landmarks must stay in front of the cameras. A step
+  that lowers the cost is kept even if the solver has not fully converged; the
+  report says which.
+- **Guard:** the result is kept only if the *current* frame still fits its
+  whole map as well as before (no fewer inliers, median error at most 5% worse).
+  Most window updates fail this guard ([results](3_experiment_results.md)).
+
+Saved poses are never rewritten when window poses change. The corrections are
+logged, and the poses stored inside the estimator are updated. This is not a
+full smoother.
 
 ### Diagnostics versus estimator inputs
 
-Constant-velocity prediction, spatial coverage and gyro comparison (`diagnose-vo`)
-and map-maintenance statistics (`diagnose-map`) are offline diagnostics. They do not constrain VO or change its acceptance rules.
-Predictions use source-time intervals and reset across discontinuities. All pose
-hypotheses are evaluated on the same pre-update map. Accepted post-BA poses may fit
-a changed map, so those diagnostic counts need not equal original acceptance counts.
+`diagnose-vo` and `diagnose-map` explain a saved run; they never change what VO
+does (a test checks that the estimator cannot import them).
 
-Gyro rotation magnitudes can be compared without extrinsics, conditional on
-source-clock alignment (`--imu-offset-ms` shifts it; zero offset is an assumption).
-Full-axis comparison requires an explicitly supplied camera-from-IMU rotation
-(`--camera-from-imu`); no identity alignment is silently assumed. Camera–IMU
-timing/extrinsics have not been calibrated.
+- `diagnose-vo` re-runs the estimator and, at every frame, scores three guesses
+  for the pose on the same map: the visual (PnP) pose, a constant-velocity (CV)
+  guess from the two previous poses, and CV movement with the visual rotation.
+  Because the map itself was built visually, the visual pose is expected to win;
+  a large difference is a reason to look at that frame, not proof of an error.
+  After a BA correction, its counts can differ from the original acceptance.
+- Where IMU data exist, it also compares how much the camera turned between
+  frames with how much the gyro says it turned. Without a measured camera-to-IMU
+  rotation only the angles are compared, not the axes, and the two clocks are
+  assumed to be aligned (`--imu-offset-ms` shifts them). An axis comparison
+  needs `--camera-from-imu`; FusionLab never assumes the two are aligned.
+- `diagnose-map` explains why the map ran out before each loss.

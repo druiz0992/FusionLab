@@ -1,9 +1,15 @@
 # 2. Status and roadmap
 
-Updated 2026-10-18. Current milestone: **camera-only monocular VO research baseline**.
-It is not reliable continuous localization. This document covers capabilities,
-limitations and planned work; [3. Experiment results](3_experiment_results.md)
-holds the evidence tables.
+Updated 2026-12-25. Current milestone: **camera-only monocular VO research baseline**.
+This document covers what works, what does not, and planned work;
+[3. Experiment results](3_experiment_results.md) holds the evidence tables. The
+words are explained in [words used in these docs](1_project_overview.md#words-used-in-these-docs).
+
+**In short:** FusionLab can record the phone's sensors, calibrate its camera, follow
+image features, and estimate the camera's motion from images alone. But the motion
+estimate keeps breaking: on an 85 s walk it restarts about 30 times, each piece has
+its own unknown scale, and there is no complete or metric trajectory yet. The IMU,
+depth and GPS are recorded but not yet used to help.
 
 ## What works
 
@@ -16,7 +22,7 @@ holds the evidence tables.
 | Monocular VO | Triangulated landmarks, PnP, explicit losses/reinitialization and experimental refinements |
 | Visualization | Source overlays, active segment-local path, diagnostics and portable/Rerun exports |
 | Diagnostics | Failure reports, common-map CV comparison, spatial support and gyro angle checks |
-| Benchmarking | EuRoC cam0 import and per-segment ground-truth evaluation (tested on generated fixtures only) |
+| Benchmarking | EuRoC cam0 import and per-segment ground-truth evaluation (tested on generated fixtures and one simulated quadlab flight) |
 
 Selected capture: [walking data index](../data/sessions/walking/20261017T183215.982977Z-45b7f9c2/README.md).
 Selected calibration remains `needs_review`; it has not been independently validated
@@ -34,16 +40,16 @@ Independent IMU experiments and gyro diagnostic plots do not constitute fusion.
 
 ## Limitation register
 
-| ID | Limitation | Work already attempted | Remaining action |
+| ID | Problem, in plain words | Tried so far | Next |
 | --- | --- | --- | --- |
-| L1 | Frequent geometric disagreement and losses | Failure diagnostics; pose acceptance A/B; keyframe-policy A/B | Validate against calibrated ground-truth data and an established baseline; inspect high-risk frames |
-| L2 | Fragile two-view depth and map quality | Third-view validation, landmark-only refinement and ablation; map-maintenance diagnosis (2026-10-21): narrow reference baselines starve the map | Per-track triangulation against each track's first observation; parallax keyframes validated on ground truth; improvement is not depth ground truth |
-| L3 | Local BA improves selected subset but often harms full-map support | Robust sparse local BA; explicit anchors; reject degrading updates | Reconcile local objective and full-map constraints; do not simply remove guard |
-| L4 | Translation jumps and ambiguous CV innovations | Common-map pose comparisons, spatial coverage and ranked image reports | Review weak-support/rotation-disagreement events; test on separate recordings |
-| L5 | Sensor calibration/timing uncertainty | RGB checkerboard fit; empirical depth units; gyro magnitude checks | Independent RGB validation; camera–IMU extrinsics/timing; RGB–depth registration |
-| L6 | No absolute scale or continuous segment linking | Explicit labels and reset isolation | Depth assistance or properly initialized VIO; relocalization/loop closure later |
-| L7 | Unknown generalization | Synthetic geometry tests and one main development walk | Benchmark and unseen real sequences; no route-specific fitting |
-| L8 | Forster input mismatch | Gravity-compensated acceleration identified as a limitation | Specific-force-compatible input before faithful phone-data preintegration |
+| L1 | Tracking is lost often: the pose fails the support gates | Failure reports; trying pose acceptance and keyframe variants | Test on data with ground truth (EuRoC, quadlab) and against ORB-SLAM3; look at the frames just before losses |
+| L2 | Landmarks are made from views too close together, so their distances are poor and the map runs out ("starves") | Third-view validation; refining landmark positions; `diagnose-map` (2026-10-21) showed that keyframes too close together starve the map | Triangulate each track against its own first view; check parallax keyframes on ground truth |
+| L3 | Bundle adjustment fits the window better but often makes the current frame fit its whole map worse | Robust local BA with fixed anchor poses; updates that make the current frame worse are refused | Make the window's goal agree with the whole map; don't just remove the guard |
+| L4 | Some poses jump, and the constant-velocity check can't tell if the jump is wrong | Comparing pose guesses on the same map; image reports of the largest jumps | Review jumps with weak support or rotation that disagrees with the gyro; test on other recordings |
+| L5 | Camera calibration and sensor timing are uncertain | Checkerboard fit; depth units measured by experiment; gyro angle checks | Validate the calibration on a new capture; measure camera-to-IMU rotation and time offset; align RGB and depth |
+| L6 | No real-world scale, and pieces can't be joined | Each piece is labelled and kept separate | Use depth for scale, or properly started visual-inertial odometry; relocalization and loop closure later |
+| L7 | Unknown how well it works on other data | Synthetic tests; one main development walk; one simulated quadlab flight | Benchmarks and new real recordings; never tune to one route |
+| L8 | The phone's acceleration has gravity already removed, but IMU preintegration (Forster) needs raw specific force | Identified | Get raw specific force before preintegrating phone data |
 
 ## Defaults and recommended inspected run
 

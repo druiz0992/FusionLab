@@ -46,7 +46,7 @@ flowchart LR
     end
     Chunk -->|Protobuf message bytes| Decode[decode_message]
     Peer -->|Protobuf message bytes| Decode
-    Decode -->|ImuRecord, CameraRecord, ...| Receive[SensorStreamSource._receive<br/>adds session, stream ID,<br/>receive times]
+    Decode -->|ImuRecord, CameraRecord, ...| Receive[SensorStreamSource._handle_message<br/>adds session, stream ID,<br/>receive times]
     Receive -->|StreamStarted, samples,<br/>SourceDiscontinuity| Queue[(bounded queue)]
     Queue -->|events| Consumer[one consumer<br/>cli._consume]
     Consumer --> Recorder[SessionRecorder<br/>in a worker thread]
@@ -147,9 +147,11 @@ recording stays strict JSON without inventing a fix.
 
 ## The source: sessions, streams and timestamps
 
-`SensorStreamSource._receive` runs once per connection. It reads up to 64 KiB at a
-time with a 0.2 s timeout; each timeout gives the parser a chance to enforce its
-deadlines.
+`SensorStreamSource._receive` runs once per connection, with that connection's
+state in a `_Connection` (session, stream descriptors, last timestamps, and one
+`_Rate` per sensor kind). `_read_loop` reads up to 64 KiB at a time with a 0.2 s
+timeout; each timeout gives the parser a chance to enforce its deadlines.
+`_handle_message` decodes each complete message and emits its sample.
 
 **Sessions.** Every connection gets a new random `session_id`, even from the same
 phone. Consumers must treat a new session as a break: there is no promise that the
@@ -323,9 +325,10 @@ The other modules build on it: `capture.py` (summaries and `inspect --plot`),
 3. Add a `…StreamDescriptor` (stating what is unverified) and a `…Sample` to
    `models.py`, include them in `SensorEvent` and `StreamStarted`, and export
    them from `__init__.py`.
-4. Handle the record in `SensorStreamSource._receive`: its kind name, descriptor
-   type, sample construction and counters in `SourceStats`. This dispatch is
-   currently one long if-chain.
+4. In `source.py`, give the record a kind name in `_kind`, its descriptor type in
+   `DESCRIPTOR_TYPES`, its sample in `_sample`, and its rate field in
+   `SensorStreamSource._update_rate`; add `decoded_<kind>_samples` and the rate
+   to `SourceStats`.
 5. If the sample carries binary data, store it as an asset in
    `SessionRecorder.write` and count its bytes in the queue limit in `_emit`.
 6. Teach `inspection.load_capture` to validate the new event.

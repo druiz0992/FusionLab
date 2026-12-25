@@ -36,20 +36,9 @@ Three programs are installed:
 | `fusionlab` | Processing and algorithms: calibration, tracking, VO, IMU baselines, evaluation |
 | `fusion-viewer` | Open portable viewer logs in Rerun |
 
-### Terms used below
-
-| Term | Meaning |
-| --- | --- |
-| Monocular VO | Visual odometry: estimating camera motion from one camera's images. Scale is unknown, so units are arbitrary. |
-| Feature track | One image point followed across consecutive frames. |
-| Keyframe | A frame kept as a reference for building the map. |
-| Landmark | A 3-D point triangulated from two or more views of a track. |
-| PnP | Perspective-n-Point: camera pose from known 3-D landmarks and their 2-D image positions. |
-| Bundle adjustment (BA) | Joint refinement of recent poses and landmarks to reduce reprojection error. |
-| Tracking loss / segment | When VO can no longer estimate a pose it restarts; each run between restarts is a segment with its own scale. |
-| EuRoC | Public drone dataset with ground truth, used for scoring. |
-| ORB-SLAM3 | External reference SLAM system, run for comparison only. |
-| `.rrd` / `.fvl` | Rerun recording file / FusionLab portable viewer log. |
+The words used in this file and in the docs (VO, track, landmark, PnP,
+segment, ...) are explained with examples in
+[words used in these docs](docs/1_project_overview.md#words-used-in-these-docs).
 
 ## Install
 
