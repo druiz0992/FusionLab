@@ -83,7 +83,9 @@ src/fusionlab/
     two_view.py                        uncalibrated pair geometry
     calibrated_motion.py               calibrated pair-motion diagnostics
     odometry/
-      visual_odometry.py               multiframe estimator (MonocularOdometry)
+      visual_odometry.py               multiframe estimator (MonocularOdometry): the per-frame flow
+      landmark_map.py                  a segment's landmarks: admit, validate, refine, prune
+      bundle_window.py                 when to run local bundle adjustment, and whether to keep it
       frame_result.py                  typed poses.jsonl records (FrameResult, TrackingStatus)
       policies.py                      named pose-acceptance, keyframe and landmark variants
       pnp.py                           PnP RANSAC, refinement and positive-depth support

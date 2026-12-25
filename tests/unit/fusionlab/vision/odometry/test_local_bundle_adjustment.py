@@ -79,14 +79,13 @@ class LocalBundleTests(unittest.TestCase):
                 focal=500.0,
             )
 
-    def test_odometry_rejects_bundle_that_degrades_current_support(self):
-        from unittest.mock import patch
-        from fusionlab.vision.odometry.local_bundle_adjustment import (
-            WindowAdjustment,
-        )
+    def _window_odometry(self):
+        """An estimator whose BA is due: three window frames, 25 landmarks,
+        current pose 4 of a sideways move; returns (vo, poses, points, observe)."""
+        from fusionlab.vision.odometry.bundle_window import BundleFrame
         from fusionlab.vision.odometry.visual_odometry import (
             MonocularOdometry,
-            _BundleFrame,
+            _Keyframe,
         )
 
         np = self.np
@@ -100,13 +99,33 @@ class LocalBundleTests(unittest.TestCase):
             camera = points @ pose[:, :3].T + pose[:, 3]
             return {i: p[:2] / p[2] for i, p in enumerate(camera)}
 
-        vo.landmarks = {i: p.copy() for i, p in enumerate(points)}
+        vo.map.mapped = {i: p.copy() for i, p in enumerate(points)}
         vo.pose = poses[-1].copy()
+        vo.reference = _Keyframe(observations(poses[1]), poses[1].copy())
         vo.step = 6
-        vo.bundle_window = [
-            _BundleFrame(pose.copy(), observations(pose), i)
+        vo.bundle.frames = [
+            BundleFrame(pose.copy(), observations(pose), i)
             for i, pose in enumerate(poses[:3])
         ]
+        return vo, poses, points, observations
+
+    def _adjust_with(self, vo, result, rays):
+        """Run the estimator's BA step with the solver returning `result`."""
+        from unittest.mock import patch
+
+        with patch(
+            "fusionlab.vision.odometry.local_bundle_adjustment.optimize_window",
+            return_value=result,
+        ):
+            return vo._adjust_bundle(rays, 500.0)
+
+    def test_odometry_rejects_bundle_that_degrades_current_support(self):
+        from fusionlab.vision.odometry.local_bundle_adjustment import (
+            WindowAdjustment,
+        )
+
+        np = self.np
+        vo, poses, points, observations = self._window_odometry()
         bad = poses.copy()
         bad[-1, 0, 3] += 10.0
         before = vo.pose.copy()
@@ -114,19 +133,32 @@ class LocalBundleTests(unittest.TestCase):
         lowered_cost = WindowAdjustment(
             bad, points, True, 2.0, 1.0, 1.0, 0.5, True, True, 3
         )
-        with patch(
-            "fusionlab.vision.odometry.local_bundle_adjustment.optimize_window",
-            return_value=lowered_cost,
-        ):
-            report = vo._adjust_bundle(observations(poses[-1]), 500.0)
+        report = self._adjust_with(vo, lowered_cost, observations(poses[-1]))
         self.assertFalse(report["accepted"])
         self.assertEqual(report["reason"], "current_frame_support_degraded")
         np.testing.assert_array_equal(vo.pose, before)
+        np.testing.assert_array_equal(vo.bundle.frames[-1].pose, poses[-1])
+
+    def test_odometry_adopts_a_bundle_that_keeps_current_support(self):
+        from fusionlab.vision.odometry.local_bundle_adjustment import (
+            WindowAdjustment,
+        )
+
+        np = self.np
+        vo, poses, points, observations = self._window_odometry()
+        # The same poses and points: support cannot drop, so the update is kept.
+        same = WindowAdjustment(poses, points, True, 2.0, 1.0, 1.0, 0.5, True, True, 3)
+        report = self._adjust_with(vo, same, observations(poses[-1]))
+        self.assertNotIn("reason", report)
+        self.assertEqual(len(report["window_pose_corrections"]), 4)
+        for frame, pose in zip(vo.bundle.frames, poses):
+            np.testing.assert_array_equal(frame.pose, pose)
+        np.testing.assert_array_equal(vo.pose, poses[-1])
 
     def test_adopted_bundle_updates_every_stored_copy_of_window_poses(self):
+        from fusionlab.vision.odometry.bundle_window import BundleCorrection
         from fusionlab.vision.odometry.visual_odometry import (
             MonocularOdometry,
-            _BundleFrame,
             _Keyframe,
         )
 
@@ -139,17 +171,14 @@ class LocalBundleTests(unittest.TestCase):
         corrected[:, 1, 3] += 0.01
         outside = np.column_stack((np.eye(3), [5.0, 0.0, 0.0]))
         ray = np.zeros(2)
-        window = [_BundleFrame(pose.copy(), {}, i) for i, pose in enumerate(poses)]
-        vo.bundle_window = window
         vo.reference = _Keyframe({}, poses[1].copy())
-        vo.landmark_observations = {7: [(poses[0].copy(), ray), (outside, ray)]}
+        vo.map.observations = {7: [(poses[0].copy(), ray), (outside, ray)]}
         landmarks = {7: np.array([0.0, 0.0, 5.0])}
-        vo._apply_bundle_correction(window, poses, corrected, landmarks)
+        vo._apply_bundle_correction(BundleCorrection(poses, corrected, landmarks))
         np.testing.assert_array_equal(vo.reference.pose, corrected[1])
-        history = vo.landmark_observations[7]
+        history = vo.map.observations[7]
         np.testing.assert_array_equal(history[0][0], corrected[0])
         # Poses outside the window are never rewritten.
         np.testing.assert_array_equal(history[1][0], outside)
-        np.testing.assert_array_equal(window[2].pose, corrected[2])
         np.testing.assert_array_equal(vo.pose, corrected[2])
-        self.assertIs(vo.landmarks, landmarks)
+        self.assertIs(vo.map.mapped, landmarks)

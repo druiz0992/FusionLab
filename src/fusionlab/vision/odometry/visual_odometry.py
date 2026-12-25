@@ -19,7 +19,12 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from fusionlab.vision.calibrated_motion import estimate_motion
+from fusionlab.vision.odometry.bundle_window import BundleCorrection, LocalBundleWindow
 from fusionlab.vision.odometry.frame_result import FrameResult
+from fusionlab.vision.odometry.landmark_map import (
+    MIN_MAP_CORRESPONDENCES,
+    LandmarkMap,
+)
 from fusionlab.vision.odometry.pnp import (
     MIN_PNP_SUPPORT,
     PNP_INLIER_THRESHOLD_PX,
@@ -48,37 +53,15 @@ from fusionlab.vision.tracks import TrackFrame
 
 if TYPE_CHECKING:
     from fusionlab._typing import Array, Rays
-    from fusionlab.vision.odometry.local_bundle_adjustment import WindowObservation
 
 # Frames further apart than this (source clock) start a new segment.
 MAX_FRAME_GAP_NS = 500_000_000
-# Minimum bootstrap tracks, triangulated landmarks, PnP correspondences and inliers.
-MIN_MAP_CORRESPONDENCES = 20
 # Landmarks born at most this many steps ago count as "recent" in PnP reports.
 RECENT_LANDMARK_STEPS = 3
 
 # Triangulation: worst-view reprojection error and minimum ray angle.
 TRIANGULATION_MAX_ERROR_PX = 2.0
 MIN_TRIANGULATION_PARALLAX_DEG = 1.0
-# Landmark validation/refinement: every kept observation must reproject this well.
-LANDMARK_MAX_ERROR_PX = 3.0
-# Observation history per landmark: the first view plus the latest views.
-MAX_LANDMARK_HISTORY = 5
-
-# Local bundle adjustment window and schedule.
-BA_WINDOW_FRAMES = 5
-BA_MIN_WINDOW_FRAMES = 4
-BA_INTERVAL_STEPS = 3
-BA_MIN_LANDMARK_VIEWS = 3
-BA_MAX_LANDMARKS = 80
-BA_MIN_OBSERVATIONS_PER_POSE = 10
-# Reject an update if the current-frame median error grows by more than 5%.
-BA_MAX_MEDIAN_ERROR_GROWTH = 1.05
-# Points at or nearer than this camera depth count as unsupported.
-BA_SUPPORT_MIN_DEPTH = 1e-6
-
-# One landmark observation: the observing world-to-camera pose and its ray.
-Observation = tuple["Array", "Array"]
 
 
 @dataclass(frozen=True)
@@ -97,25 +80,6 @@ class _Keyframe:
     pose: Array  # 3×4 world-to-camera
 
 
-@dataclass
-class _BundleFrame:
-    """One pose of the local bundle-adjustment window and its rays."""
-
-    pose: Array  # 3×4 world-to-camera; replaced when BA is adopted
-    points: Rays
-    step: int | None  # estimator step; None for the segment's origin frame
-
-
-@dataclass
-class _LandmarkUpdateCounts:
-    """Third-view validation and refinement outcomes for one frame."""
-
-    confirmed: int = 0
-    rejected_third_view: int = 0
-    refined: int = 0
-    pending: int = 0
-
-
 @dataclass(frozen=True)
 class PnpSnapshot:
     """Diagnostic-only copy of the map PnP saw, before this frame changed it.
@@ -129,30 +93,6 @@ class PnpSnapshot:
     normalized: Array  # (N, 2) their rays in this frame
     camera: Array  # 3×3 tracking-pixel camera matrix
     candidate_pose: Array | None  # RANSAC world-to-camera, before gates
-
-
-def _bounded_history(
-    history: list[Observation], observation: Observation
-) -> list[Observation]:
-    """Append an observation, keeping the first view and the latest ones."""
-    history = history + [observation]
-    if len(history) > MAX_LANDMARK_HISTORY:
-        history = [history[0]] + history[-(MAX_LANDMARK_HISTORY - 1) :]
-    return history
-
-
-def _window_observations(
-    window: list[_BundleFrame], identifiers: list[int]
-) -> list[WindowObservation]:
-    """(frame index, landmark index, ray) for every landmark seen in each frame."""
-    from fusionlab.vision.odometry.local_bundle_adjustment import WindowObservation
-
-    return [
-        WindowObservation(camera, index, frame.points[key])
-        for camera, frame in enumerate(window)
-        for index, key in enumerate(identifiers)
-        if key in frame.points
-    ]
 
 
 def _origin_pose() -> Array:
@@ -177,11 +117,10 @@ class MonocularOdometry:
     is one arbitrary unit. No unit translations are accumulated after bootstrap:
     subsequent translations come from PnP against the existing 3D landmarks.
 
-    Map state (all keyed by track ID, cleared with the segment):
-    `landmarks` are mapped points used by PnP; `pending_landmarks` await
-    third-view validation; `landmark_observations` hold bounded (pose, ray)
-    histories; `confirmed_landmarks` passed a later view; `bundle_window` is
-    the local BA window.
+    It owns the per-frame flow (bootstrap, PnP, extending the map); the
+    segment's landmarks live in `map` (a `LandmarkMap`) and the local bundle
+    adjustment window in `bundle` (a `LocalBundleWindow`), both cleared when
+    a segment ends.
     """
 
     def __init__(
@@ -215,14 +154,9 @@ class MonocularOdometry:
         self.reference: _Keyframe | None = None
         self.pose: Array | None = None
         self.segment = 0
-        # Map state, cleared by `_clear_map`.
-        self.landmarks: dict[int, Array] = {}
-        self.pending_landmarks: dict[int, Array] = {}
-        self.landmark_observations: dict[int, list[Observation]] = {}
-        self.confirmed_landmarks: set[int] = set()
-        self.bundle_window: list[_BundleFrame] = []
-        # Step at which each landmark was triangulated (for age reports).
-        self.landmark_birth: dict[int, int] = {}
+        # Segment map and BA window, cleared by `_clear_map`.
+        self.map = LandmarkMap(self.landmark_policy)
+        self.bundle = LocalBundleWindow()
         # Continuity checks: last tracking geometry and source timestamp.
         self.geometry: tuple[Any, ...] | None = None
         self.previous_time: int | None = None
@@ -299,11 +233,8 @@ class MonocularOdometry:
     def _clear_map(self) -> None:
         """Drop the pose and every landmark structure of the current segment."""
         self.pose = None
-        self.landmarks = {}
-        self.bundle_window = []
-        self.pending_landmarks = {}
-        self.landmark_observations = {}
-        self.confirmed_landmarks = set()
+        self.map.clear()
+        self.bundle.clear()
 
     def _start_record(self, row: TrackFrame, points: Rays) -> dict[str, Any]:
         """Core fields and map counts before this frame changes anything."""
@@ -312,11 +243,11 @@ class MonocularOdometry:
             "received_monotonic_ns": row.received_monotonic_ns,
             "segment": self.segment,
             "status": "initializing",
-            "landmarks": len(self.landmarks),
+            "landmarks": len(self.map.mapped),
             "visible_features": len(points),
-            "landmarks_before": len(self.landmarks),
-            "visible_landmarks": len(self.landmarks.keys() & points.keys()),
-            "landmarks_no_longer_visible": len(self.landmarks.keys() - points.keys()),
+            "landmarks_before": len(self.map.mapped),
+            "visible_landmarks": len(self.map.mapped.keys() & points.keys()),
+            "landmarks_no_longer_visible": len(self.map.mapped.keys() - points.keys()),
             "landmarks_added": 0,
         }
 
@@ -362,8 +293,8 @@ class MonocularOdometry:
             bootstrap=True,
         )
         record["triangulation"] = asdict(self.triangulation_diagnostics)
-        record["landmarks_added"] = len(self.landmarks)
-        if len(self.landmarks) < MIN_MAP_CORRESPONDENCES:
+        record["landmarks_added"] = len(self.map.mapped)
+        if len(self.map.mapped) < MIN_MAP_CORRESPONDENCES:
             self._clear_map()
             record["reason"] = "insufficient_triangulated_landmarks"
             return False
@@ -424,7 +355,7 @@ class MonocularOdometry:
         """
         import numpy as np
 
-        identifiers = self._triangulation_candidates(points_a, points_b)
+        identifiers = self.map.new_ids(points_a, points_b)
         counts = TriangulationCounts(candidates=len(identifiers))
         self.triangulation_diagnostics = counts
         if not identifiers:
@@ -453,7 +384,13 @@ class MonocularOdometry:
                 and parallax >= MIN_TRIANGULATION_PARALLAX_DEG
             ):
                 observations = ((pose_a, a[index]), (pose_b, b[index]))
-                self._admit_landmark(key, points[index], observations, bootstrap)
+                self.map.admit(
+                    key,
+                    points[index],
+                    observations,
+                    step=self.step,
+                    bootstrap=bootstrap,
+                )
                 counts.accepted += 1
                 counts.accepted_parallax_deg.append(parallax)
                 counts.accepted_max_reprojection_px.append(error_px)
@@ -461,35 +398,6 @@ class MonocularOdometry:
                 counts.high_reprojection_error += 1
             else:
                 counts.low_parallax += 1
-
-    def _triangulation_candidates(self, points_a: Rays, points_b: Rays) -> list[int]:
-        """Track IDs in both views that are neither mapped nor pending."""
-        return sorted(
-            (points_a.keys() & points_b.keys())
-            - self.landmarks.keys()
-            - self.pending_landmarks.keys()
-        )
-
-    def _admit_landmark(
-        self,
-        key: int,
-        point: Array,
-        observations: tuple[Observation, ...],
-        bootstrap: bool,
-    ) -> None:
-        """Store an accepted point as mapped or, under validation, as pending.
-
-        Bootstrap points always enter the map: they must seed the first PnP.
-        """
-        if self.landmark_policy.keeps_observations:
-            self.landmark_observations[key] = [
-                (pose.copy(), ray.copy()) for pose, ray in observations
-            ]
-        if self.landmark_policy.validate_third_view and not bootstrap:
-            self.pending_landmarks[key] = point
-        else:
-            self.landmarks[key] = point
-        self.landmark_birth[key] = self.step
 
     # -- Tracking against the map ----------------------------------------------
 
@@ -504,9 +412,9 @@ class MonocularOdometry:
         """Estimate this frame's pose by PnP; extend the map. False on loss."""
         import numpy as np
 
-        shared = sorted(self.landmarks.keys() & points.keys())
+        shared = sorted(self.map.mapped.keys() & points.keys())
         record["pnp_candidates"] = len(shared)
-        objects = np.array([self.landmarks[key] for key in shared]).reshape(-1, 3)
+        objects = np.array([self.map.mapped[key] for key in shared]).reshape(-1, 3)
         rays = np.array([points[key] for key in shared]).reshape(-1, 2)
         pnp = None
         if len(shared) >= MIN_MAP_CORRESPONDENCES:
@@ -556,9 +464,7 @@ class MonocularOdometry:
             return
         residuals = pnp.reprojection_errors_px(focal)
         record["pnp_median_candidate_error_px"] = _median_or_none(residuals)
-        ages = np.array(
-            [self.step - self.landmark_birth.get(key, self.step) for key in shared]
-        )
+        ages = np.array([self.map.age_steps(key, self.step) for key in shared])
         recent = ages <= RECENT_LANDMARK_STEPS
         for label, selection in (("recent", recent), ("older", ~recent)):
             record[f"pnp_{label}_landmarks"] = int(selection.sum())
@@ -690,10 +596,12 @@ class MonocularOdometry:
         replenished the map (or, for explicit policies, whenever selected).
         """
         if self.landmark_policy.keeps_observations:
-            record["multiview_update"] = self._update_landmarks(points, focal)
+            record["multiview_update"] = self.map.update(
+                points, self._tracked_pose, focal
+            )
         pose = self._tracked_pose
         reference = self._reference_keyframe
-        old_count = len(self.landmarks)
+        old_count = len(self.map.mapped)
         decision = self.keyframe_policy.decide(
             reference.points, reference.pose, points, pose
         )
@@ -702,10 +610,10 @@ class MonocularOdometry:
         if decision["selected"]:
             self._triangulate(reference.points, reference.pose, points, pose, focal)
             record["triangulation"] = asdict(self.triangulation_diagnostics)
-        record["landmarks_added"] = len(self.landmarks) - old_count
+        record["landmarks_added"] = len(self.map.mapped) - old_count
         if (
             (self.keyframe_policy.explicit and decision["selected"])
-            or len(self.landmarks) > old_count
+            or len(self.map.mapped) > old_count
             or (
                 self.landmark_policy.validate_third_view
                 and decision["selected"]
@@ -714,104 +622,9 @@ class MonocularOdometry:
         ):
             self.reference = _Keyframe(points, pose.copy())
         # IDs never return after loss; bound memory to currently visible IDs.
-        self.landmarks = {
-            key: value for key, value in self.landmarks.items() if key in points
-        }
+        self.map.keep_visible(points)
 
     # -- Landmark validation and refinement -----------------------------------
-
-    def _update_landmarks(self, points: Rays, focal: float) -> dict[str, int]:
-        """Validate a new observation after estimating pose from the active map.
-
-        Bootstrap landmarks must provisionally seed the first PnP pose. Later
-        candidates remain pending until a third view validates them; they never
-        participate in estimating the pose used for their own third-view test.
-        Returns the outcome counts for this frame.
-        """
-        counts = _LandmarkUpdateCounts()
-        for pending, population in (
-            (False, self.landmarks),
-            (True, self.pending_landmarks),
-        ):
-            for key in list(population):
-                if key in points and key in self.landmark_observations:
-                    self._observe_landmark(
-                        key, population, pending, points[key], focal, counts
-                    )
-        self._prune_landmark_records(points)
-        counts.pending = len(self.pending_landmarks)
-        return asdict(counts)
-
-    def _observe_landmark(
-        self,
-        key: int,
-        population: dict[int, Array],
-        pending: bool,
-        ray: Array,
-        focal: float,
-        counts: _LandmarkUpdateCounts,
-    ) -> None:
-        """Test one landmark against the current view; extend or refine it.
-
-        `population` is the dict the landmark lives in (mapped or pending). A
-        landmark that fits this view gains the observation and, under the
-        refinement policy, a re-estimated position that must still fit every
-        kept view; a pending landmark that fits is promoted to the map.
-        """
-        from fusionlab.vision.odometry.landmark_refinement import (
-            refine_landmark,
-            reprojection_errors,
-        )
-
-        import numpy as np
-
-        point = population[key]
-        observation = (self._tracked_pose.copy(), ray.copy())
-        error = reprojection_errors(point, [observation], focal)[0]
-        if not np.isfinite(error) or error > LANDMARK_MAX_ERROR_PX:
-            # Only unconfirmed landmarks are dropped; confirmed ones may simply
-            # be occluded or mismatched in this frame.
-            if (
-                self.landmark_policy.validate_third_view
-                and key not in self.confirmed_landmarks
-            ):
-                del population[key]
-                self.landmark_observations.pop(key, None)
-                counts.rejected_third_view += 1
-            return
-        history = _bounded_history(self.landmark_observations[key], observation)
-        candidate = (
-            refine_landmark(point, history)
-            if self.landmark_policy.refine_positions
-            else point.copy()
-        )
-        errors = reprojection_errors(candidate, history, focal)
-        if not (np.isfinite(errors).all() and errors.max() <= LANDMARK_MAX_ERROR_PX):
-            return
-        self.landmark_observations[key] = history
-        population[key] = candidate
-        if self.landmark_policy.refine_positions:
-            counts.refined += 1
-        if key not in self.confirmed_landmarks:
-            self.confirmed_landmarks.add(key)
-            counts.confirmed += 1
-        if pending:
-            self.landmarks[key] = candidate
-            del self.pending_landmarks[key]
-
-    def _prune_landmark_records(self, points: Rays) -> None:
-        """Forget pending points, histories and confirmations of unseen IDs."""
-        live = set(points)
-        self.pending_landmarks = {
-            key: point for key, point in self.pending_landmarks.items() if key in live
-        }
-        keep = (self.landmarks.keys() | self.pending_landmarks.keys()) & live
-        self.landmark_observations = {
-            key: history
-            for key, history in self.landmark_observations.items()
-            if key in keep
-        }
-        self.confirmed_landmarks.intersection_update(keep)
 
     # -- Completing a tracked frame -------------------------------------------
 
@@ -819,18 +632,14 @@ class MonocularOdometry:
         self, points: Rays, focal: float, record: dict[str, Any]
     ) -> None:
         """Prune birth steps, optionally run local BA, then report the pose."""
-        self.landmark_birth = {
-            key: self.landmark_birth[key]
-            for key in self.landmarks.keys() | self.pending_landmarks.keys()
-            if key in self.landmark_birth
-        }
+        self.map.prune_birth()
         if self.bundle_adjustment:
             record["bundle_adjustment"] = self._adjust_bundle(points, focal)
         pose = self._tracked_pose
         record.update(
             status="tracking",
             segment=self.segment,
-            landmarks=len(self.landmarks),
+            landmarks=len(self.map.mapped),
             camera_center_arbitrary=camera_center(pose).tolist(),
             world_to_camera=pose.tolist(),
         )
@@ -838,185 +647,30 @@ class MonocularOdometry:
     # -- Local bundle adjustment ----------------------------------------------
 
     def _adjust_bundle(self, points: Rays, focal: float) -> dict[str, Any]:
-        """Optimize a bounded local window and validate current map support.
-
-        Every BA_INTERVAL_STEPS frames, jointly refine up to BA_MAX_LANDMARKS
-        well-observed landmarks and the window poses. The update is kept only
-        if it does not degrade support in the current frame. Returns the
-        `bundle_adjustment` diagnostics; skipped attempts carry a `reason`.
-        """
-        from fusionlab.vision.odometry.local_bundle_adjustment import (
-            DegenerateAnchorBaseline,
-            optimize_window,
+        """Run the local bundle-adjustment window (bundle_window.py) on this
+        frame and adopt its correction, if it kept one; returns diagnostics."""
+        diagnostics, correction = self.bundle.adjust(
+            step=self.step,
+            origin_points=self.anchor.points if self.anchor else None,
+            pose=self._tracked_pose,
+            points=points,
+            landmarks=self.map.mapped,
+            focal=focal,
         )
-
-        import numpy as np
-
-        self._append_bundle_frame(points)
-        window = self.bundle_window
-        if len(window) < BA_MIN_WINDOW_FRAMES or self.step % BA_INTERVAL_STEPS:
-            return _skipped_bundle("waiting_for_window_or_interval")
-        identifiers = self._select_bundle_landmarks(window)
-        if len(identifiers) < MIN_MAP_CORRESPONDENCES:
-            return _skipped_bundle("insufficient_multiview_landmarks")
-        poses = np.array([frame.pose for frame in window])
-        objects = np.array([self.landmarks[key] for key in identifiers])
-        observations = _window_observations(window, identifiers)
-        if any(
-            sum(o.camera == index for o in observations) < BA_MIN_OBSERVATIONS_PER_POSE
-            for index in range(len(window))
-        ):
-            return _skipped_bundle("insufficient_pose_observations")
-        try:
-            adjustment = optimize_window(poses, objects, observations, focal=focal)
-        except DegenerateAnchorBaseline:
-            # A near-stationary anchor baseline cannot constrain local scale.
-            return _skipped_bundle("degenerate_anchor_baseline")
-        diagnostics = adjustment.summary()
-        diagnostics.update(
-            attempted=True,
-            window_frames=len(window),
-            optimized_landmarks=len(identifiers),
-        )
-        if not adjustment.accepted:
-            return diagnostics
-        new_poses = adjustment.poses
-        proposed = {**self.landmarks, **dict(zip(identifiers, adjustment.points))}
-        if not self._bundle_keeps_current_support(
-            new_poses[-1], proposed, points, focal, diagnostics
-        ):
-            diagnostics.update(accepted=False, reason="current_frame_support_degraded")
-            return diagnostics
-        self._apply_bundle_correction(window, poses, new_poses, proposed)
-        diagnostics["window_pose_corrections"] = [
-            {"step": frame.step, "world_to_camera": pose.tolist()}
-            for frame, pose in zip(window, new_poses)
-        ]
+        if correction is not None:
+            self._apply_bundle_correction(correction)
         return diagnostics
 
-    def _append_bundle_frame(self, points: Rays) -> None:
-        """Add this frame to the sliding window, seeding it with the origin."""
-        if not self.bundle_window:
-            if self.anchor is None:
-                raise RuntimeError("A tracking segment always has an anchor frame")
-            self.bundle_window.append(
-                _BundleFrame(_origin_pose(), self.anchor.points, None)
-            )
-        self.bundle_window.append(
-            _BundleFrame(self._tracked_pose.copy(), points, self.step)
-        )
-        self.bundle_window = self.bundle_window[-BA_WINDOW_FRAMES:]
-
-    def _select_bundle_landmarks(self, window: list[_BundleFrame]) -> list[int]:
-        """Landmarks seen in enough window frames, most-observed first."""
-        counts = {
-            key: sum(key in frame.points for frame in window) for key in self.landmarks
-        }
-        return sorted(
-            (key for key, count in counts.items() if count >= BA_MIN_LANDMARK_VIEWS),
-            key=lambda key: (-counts[key], key),
-        )[:BA_MAX_LANDMARKS]
-
-    def _bundle_keeps_current_support(
-        self,
-        new_pose: Array,
-        proposed: dict[int, Array],
-        points: Rays,
-        focal: float,
-        diagnostics: dict[str, Any],
-    ) -> bool:
-        """Guard: the update must not reduce support in the current frame.
-
-        The selected-window cost can improve while the full current map fits
-        worse; that case is rejected (see docs/3_experiment_results.md).
-        """
-        import numpy as np
-
-        shared = sorted(self.landmarks.keys() & points.keys())
-        before_count, before_error = _current_support(
-            self._tracked_pose, self.landmarks, shared, points, focal
-        )
-        after_count, after_error = _current_support(
-            new_pose, proposed, shared, points, focal
-        )
-        diagnostics.update(
-            current_support_before=before_count,
-            current_support_after=after_count,
-            current_median_error_before_px=before_error,
-            current_median_error_after_px=after_error,
-        )
-        return not (
-            after_count < before_count
-            or not np.isfinite(after_error)
-            or after_error > before_error * BA_MAX_MEDIAN_ERROR_GROWTH
-        )
-
-    def _apply_bundle_correction(
-        self,
-        window: list[_BundleFrame],
-        poses: Array,
-        new_poses: Array,
-        proposed: dict[int, Array],
-    ) -> None:
+    def _apply_bundle_correction(self, correction: BundleCorrection) -> None:
         """Adopt corrected window poses and landmarks everywhere they are stored.
 
         Observation histories and the reference keyframe refer to window poses by
         value, so they are updated too. Other historical poses stay fixed; there
         is no marginalization, and saved output poses are never rewritten.
         """
-        for history in self.landmark_observations.values():
-            for index, (pose, observed) in enumerate(history):
-                corrected = _corrected_pose(pose, poses, new_poses)
-                if corrected is not None:
-                    history[index] = (corrected, observed)
+        self.map.adopt_bundle_adjustment(correction.landmarks, correction.corrected)
         reference = self._reference_keyframe
-        corrected = _corrected_pose(reference.pose, poses, new_poses)
+        corrected = correction.corrected(reference.pose)
         if corrected is not None:
             self.reference = _Keyframe(reference.points, corrected)
-        for frame, pose in zip(window, new_poses):
-            frame.pose = pose.copy()
-        self.landmarks = proposed
-        self.pose = new_poses[-1].copy()
-
-
-def _skipped_bundle(reason: str) -> dict[str, Any]:
-    """Diagnostics for a bundle adjustment that was not attempted."""
-    return {"attempted": False, "reason": reason}
-
-
-def _corrected_pose(pose: Array, old_poses: Array, new_poses: Array) -> Array | None:
-    """A copy of the BA correction for `pose` if it is a window pose, else None."""
-    import numpy as np
-
-    for old, new in zip(old_poses, new_poses):
-        if np.array_equal(pose, old):
-            return new.copy()
-    return None
-
-
-def _current_support(
-    pose: Array,
-    landmarks: dict[int, Array],
-    shared: list[int],
-    points: Rays,
-    focal: float,
-) -> tuple[int, float]:
-    """Count landmarks within 3 px in this frame, and the median error.
-
-    Points at or behind BA_SUPPORT_MIN_DEPTH get infinite error, so they count
-    as unsupported and raise the median rather than being dropped.
-    """
-    import numpy as np
-
-    objects = np.array([landmarks[key] for key in shared])
-    camera = objects @ pose[:, :3].T + pose[:, 3]
-    errors = np.full(len(shared), np.inf)
-    valid = (camera[:, 2] > BA_SUPPORT_MIN_DEPTH) & np.isfinite(camera).all(axis=1)
-    observed = np.array([points[key] for key in shared])
-    errors[valid] = (
-        np.linalg.norm(
-            camera[valid, :2] / camera[valid, 2, None] - observed[valid], axis=1
-        )
-        * focal
-    )
-    return int((errors <= PNP_INLIER_THRESHOLD_PX).sum()), float(np.median(errors))
+        self.pose = correction.new_poses[-1].copy()

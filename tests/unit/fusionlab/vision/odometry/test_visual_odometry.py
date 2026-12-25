@@ -82,7 +82,7 @@ class VisualOdometryTests(unittest.TestCase):
             self.assertEqual(audit["failure_count"], 1)
             self.assertEqual(audit["counterfactual_same_gate_recoveries"], 0)
             self.assertGreater(audit["triangulated_landmark_observations"], 0)
-        self.assertEqual(len(vo.landmarks), 0)
+        self.assertEqual(len(vo.map.mapped), 0)
 
     def test_triangulation_rejects_negative_depth_and_weak_parallax(self):
         np = self.np
@@ -93,7 +93,7 @@ class VisualOdometryTests(unittest.TestCase):
         a = {i: p[:2] / p[2] for i, p in enumerate(points)}
         b = {i: (p + [-1, 0, 0])[:2] / p[2] for i, p in enumerate(points)}
         vo._triangulate(a, pose_a, b, pose_b, 500.0)
-        self.assertEqual(set(vo.landmarks), {0})
+        self.assertEqual(set(vo.map.mapped), {0})
         self.assertEqual(vo.triangulation_diagnostics.accepted, 1)
         self.assertEqual(vo.triangulation_diagnostics.low_parallax, 1)
         self.assertEqual(vo.triangulation_diagnostics.invalid_depth_or_homogeneous, 1)
