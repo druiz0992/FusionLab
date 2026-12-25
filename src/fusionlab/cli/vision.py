@@ -5,13 +5,12 @@ import json
 from pathlib import Path
 
 from fusionlab.cli._common import Commands, print_json, rerun_viewer_factory
+from fusionlab.visualization.tracking_overlay import DISPLAY_ROTATIONS
 from fusionlab.vision.odometry.policies import (
     KEYFRAME_POLICIES,
     LANDMARK_POLICIES,
     POSE_ACCEPTANCE,
 )
-
-DISPLAY_ROTATIONS = (0, 90, 180, 270)
 
 
 def register(commands: Commands) -> None:
@@ -146,7 +145,8 @@ def _register_tracking(commands: Commands) -> None:
 
 def run_track_features(args: argparse.Namespace) -> None:
     """Follow image features across a capture's frames and save tracks.jsonl."""
-    from fusionlab.vision.feature_tracking import TrackingConfig, track_capture
+    from fusionlab.pipelines.feature_tracking import track_capture
+    from fusionlab.vision.feature_tracking import TrackingConfig
 
     report = track_capture(
         args.capture,
@@ -255,7 +255,7 @@ def _register_visual_odometry(commands: Commands) -> None:
 
 def run_visual_odometry(args: argparse.Namespace) -> None:
     """Run monocular VO over tracks.jsonl and print the run summary."""
-    from fusionlab.vision.odometry.runner import run_odometry
+    from fusionlab.pipelines.visual_odometry import run_odometry
 
     report = run_odometry(
         args.tracks,

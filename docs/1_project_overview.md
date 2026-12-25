@@ -77,7 +77,7 @@ src/fusionlab/
   vision/
     calibration.py                     checkerboard target and intrinsic fitting
     calibration_validation.py          scoring fixed intrinsics on a separate capture
-    feature_tracking.py                image correspondences and overlays
+    feature_tracking.py                image correspondences (FeatureTracker)
     tracks.py                          typed tracks.jsonl records (TrackFrame) and readers
     rays.py                            undistorted track rays, tracking-pixel K
     two_view.py                        uncalibrated pair geometry
@@ -88,7 +88,6 @@ src/fusionlab/
       policies.py                      named pose-acceptance, keyframe and landmark variants
       pnp.py                           PnP RANSAC, refinement and positive-depth support
       triangulation.py                 two-view ray triangulation and candidate quality
-      runner.py                        runs VO over tracks; writes poses, reports, summary
       landmark_refinement.py           landmark-only optimization
       local_bundle_adjustment.py       joint local pose/landmark optimization
   evaluation/
@@ -100,7 +99,16 @@ src/fusionlab/
   visualization/
     visualization_adapter.py           exports to fusion_viewer messages
     odometry_replay.py                 VO video/status/segment-path viewer replay
+    tracking_overlay.py                feature-track overlay images and viewer messages
+  pipelines/                         whole runs: read inputs, run an algorithm, save
+    feature_tracking.py                capture → tracks.jsonl, overlays, summary
+    visual_odometry.py                 tracks → poses.jsonl, reports, summary
 ```
+
+Each group imports only the groups below it: `cli` → `pipelines` →
+`evaluation`, `visualization` → `vision`, `inertial`, `recordings` →
+`sensor_stream`. So an algorithm can be reused without the reports or the viewer,
+and `tests/unit/test_import_layers.py` fails if an import goes the wrong way.
 
 Other top-level folders:
 

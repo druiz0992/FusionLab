@@ -18,11 +18,25 @@ if TYPE_CHECKING:
 
 # Reprojection threshold for PnP support, in approximate tracking pixels.
 PNP_INLIER_THRESHOLD_PX = 3.0
+# A pose is accepted only with at least this many supporting landmarks that
+# are also at least this share of the landmarks visible in the frame.
+MIN_PNP_SUPPORT = 20
+MIN_PNP_SUPPORT_RATIO = 0.5
 # Iterative PnP needs this many correspondences to refine a seed pose.
 MIN_REFINEMENT_CORRESPONDENCES = 6
 # EPnP RANSAC budget and the probability of drawing one outlier-free sample.
 RANSAC_ITERATIONS = 100
 RANSAC_CONFIDENCE = 0.999
+
+
+def passes_support_gates(support: int, support_ratio: float) -> bool:
+    """The acceptance rule for a PnP pose, shared by the estimator and every
+    diagnostic that asks "would this pose have been accepted?".
+
+    `support` counts landmarks within PNP_INLIER_THRESHOLD_PX (in front of the
+    camera); `support_ratio` is that count divided by the visible landmarks.
+    """
+    return support >= MIN_PNP_SUPPORT and support_ratio >= MIN_PNP_SUPPORT_RATIO
 
 
 @dataclass(frozen=True)

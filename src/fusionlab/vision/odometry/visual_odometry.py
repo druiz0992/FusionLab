@@ -21,8 +21,10 @@ from typing import TYPE_CHECKING, Any
 from fusionlab.vision.calibrated_motion import estimate_motion
 from fusionlab.vision.odometry.frame_result import FrameResult
 from fusionlab.vision.odometry.pnp import (
+    MIN_PNP_SUPPORT,
     PNP_INLIER_THRESHOLD_PX,
     PnpCandidate,
+    passes_support_gates,
     positive_depth_support,
     refine_on_inliers,
     refine_pose_support,
@@ -52,8 +54,6 @@ if TYPE_CHECKING:
 MAX_FRAME_GAP_NS = 500_000_000
 # Minimum bootstrap tracks, triangulated landmarks, PnP correspondences and inliers.
 MIN_MAP_CORRESPONDENCES = 20
-# PnP inliers must also be at least this share of visible map landmarks.
-MIN_PNP_SUPPORT_RATIO = 0.5
 # Landmarks born at most this many steps ago count as "recent" in PnP reports.
 RECENT_LANDMARK_STEPS = 3
 
@@ -595,10 +595,7 @@ class MonocularOdometry:
 
     def _passes_support_gates(self, pnp: PnpCandidate, shared: list[int]) -> bool:
         """Accept only with enough inliers that are also a large enough share."""
-        return (
-            len(pnp.inliers) >= MIN_MAP_CORRESPONDENCES
-            and len(pnp.inliers) / len(shared) >= MIN_PNP_SUPPORT_RATIO
-        )
+        return passes_support_gates(len(pnp.inliers), len(pnp.inliers) / len(shared))
 
     def _record_counterfactual_refinement(
         self,
@@ -625,9 +622,8 @@ class MonocularOdometry:
             positive_depth_support(pnp.objects, pnp.rays, rotation, translation, focal)
         )
         record["diagnostic_refined_support"] = support
-        record["diagnostic_refinement_passes_same_gates"] = bool(
-            support >= MIN_MAP_CORRESPONDENCES
-            and support / len(shared) >= MIN_PNP_SUPPORT_RATIO
+        record["diagnostic_refinement_passes_same_gates"] = passes_support_gates(
+            support, support / len(shared)
         )
 
     def _failure_category(self, pnp: PnpCandidate | None, shared: list[int]) -> str:
@@ -636,7 +632,7 @@ class MonocularOdometry:
             return "too_few_visible_landmarks"
         if pnp is None:
             return "pnp_solver_failed"
-        if len(pnp.inliers) < MIN_MAP_CORRESPONDENCES:
+        if len(pnp.inliers) < MIN_PNP_SUPPORT:
             return "too_few_pnp_inliers"
         return "low_pnp_inlier_ratio"
 

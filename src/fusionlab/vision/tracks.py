@@ -1,6 +1,6 @@
 """Typed records for feature-tracking output (`tracks.jsonl`).
 
-`feature_tracking.track_capture` writes one `TrackFrame` per camera frame;
+`fusionlab.pipelines.feature_tracking.track_capture` writes one `TrackFrame` per camera frame;
 two-view geometry, visual odometry and diagnostics read them back. The JSON
 layout is unchanged from the original dict rows, so existing files still load.
 

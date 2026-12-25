@@ -64,8 +64,8 @@ class EurocBenchmarkTests(unittest.TestCase):
 
     def test_import_tracks_and_odometry_keep_source_and_timestamps(self):
         from fusionlab.recordings.euroc import import_sequence
-        from fusionlab.vision.feature_tracking import track_capture
-        from fusionlab.vision.odometry.runner import run_odometry
+        from fusionlab.pipelines.feature_tracking import track_capture
+        from fusionlab.pipelines.visual_odometry import run_odometry
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -182,7 +182,7 @@ class FeatureTrackingTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
         from hashlib import sha256
-        from fusionlab.vision.feature_tracking import track_capture
+        from fusionlab.pipelines.feature_tracking import track_capture
         from fusion_viewer import ViewerClient, ImageSample
         from fusion_viewer.recording import LogSink, read_log
 
@@ -434,7 +434,7 @@ class DiagnoseMapIntegrationTests(unittest.TestCase):
         return json.loads(stdout.getvalue())
 
     def test_reports_map_and_parallax_for_a_saved_run(self):
-        from fusionlab.vision.odometry.runner import run_odometry
+        from fusionlab.pipelines.visual_odometry import run_odometry
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -463,7 +463,7 @@ class DiagnoseMapIntegrationTests(unittest.TestCase):
 
     def test_refuses_an_existing_output_directory(self):
         from fusionlab.cli import main
-        from fusionlab.vision.odometry.runner import run_odometry
+        from fusionlab.pipelines.visual_odometry import run_odometry
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

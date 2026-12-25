@@ -1,34 +1,20 @@
 """Offline Shi–Tomasi / pyramidal Lucas–Kanade tracking in image pixels.
 
 `FeatureTracker` follows corners through consecutive grayscale frames and gives
-each a persistent ID. `track_capture` replays one camera stream of a recording,
-writes `tracks.jsonl` (typed `TrackFrame` rows) plus overlay JPEGs, and can show
-them in the viewer. Coordinates are resized, unrotated tracking pixels (+X right,
-+Y down); display rotation only affects the rendered overlays.
+each a persistent ID. It only sees images: reading a recording, writing
+`tracks.jsonl` and drawing overlays live in `fusionlab.pipelines.feature_tracking`
+and `fusionlab.visualization.tracking_overlay`. Coordinates are resized,
+unrotated tracking pixels (+X right, +Y down).
 """
 
 from __future__ import annotations
 
-import json
-from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack
-from dataclasses import asdict, dataclass
-from hashlib import sha256
+from dataclasses import dataclass
 from math import isfinite
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fusionlab.vision.tracks import TrackFrame
-
 if TYPE_CHECKING:
-    from fusion_viewer import ViewerClient
     from fusionlab._typing import Array
-
-# Method caveats saved with every report (what the numbers do not show).
-TRACKING_SCOPE = (
-    "Pixel tracks only; no pose, metric motion or calibrated geometry. RANSAC is "
-    "heuristic and can be degenerate."
-)
 
 # Pyramidal Lucas–Kanade search window (px) and pyramid depth.
 LK_WINDOW_PX = (21, 21)
@@ -39,16 +25,9 @@ FUNDAMENTAL_CONFIDENCE = 0.99
 # Shi–Tomasi detection: relative corner quality and minimum spacing (px).
 CORNER_QUALITY = 0.01
 MIN_CORNER_SPACING_PX = 10
-DISPLAY_ROTATIONS = (0, 90, 180, 270)
-# Overlay colors (BGR): surviving tracks/motion lines, new detections, text.
-SURVIVING_COLOR = (0, 220, 0)
-NEW_COLOR = (0, 160, 255)
-TEXT_COLOR = (255, 255, 255)
 
 # A surviving track's motion this frame: ((x0, y0), (x1, y1)) tracking pixels.
 Trail = tuple[tuple[float, float], tuple[float, float]]
-# Opens a viewer for the duration of one tracking run and closes it after.
-ViewerFactory = Callable[[], AbstractContextManager["ViewerClient"]]
 
 
 @dataclass(frozen=True)
@@ -342,264 +321,3 @@ class FeatureTracker:
 def _trail(start: Array, end: Array) -> Trail:
     """One motion line from OpenCV (x, y) points, as plain floats."""
     return (float(start[0]), float(start[1])), (float(end[0]), float(end[1]))
-
-
-def track_capture(
-    capture: Path,
-    output: Path,
-    *,
-    config: TrackingConfig = TrackingConfig(),
-    max_frames: int | None = None,
-    stream_id: str | None = None,
-    viewer: ViewerClient | None = None,
-    viewer_factory: ViewerFactory | None = None,
-    display_rotation: int = 90,
-) -> dict[str, Any]:
-    """Replay one camera stream into a new directory of tracks and overlays.
-
-    The optional viewer receives the same overlays and feature-count diagnostics.
-    Capture assets are read and checked without modifying the source recording.
-    With `stream_id` None, the first camera stream in the recording is used.
-    """
-    if viewer is not None and viewer_factory is not None:
-        raise ValueError("Supply a viewer or viewer factory, not both")
-    if display_rotation not in DISPLAY_ROTATIONS:
-        raise ValueError("Display rotation must be 0, 90, 180 or 270")
-    tracker = FeatureTracker(config)
-    if max_frames is not None and max_frames <= 0:
-        raise ValueError("max_frames must be positive")
-    output.mkdir(parents=True, exist_ok=False)
-    (output / "overlays").mkdir()
-    # Reserve the analysis directory before a file-based viewer can create it.
-    # ExitStack also closes factory-owned viewers if processing raises an error.
-    with ExitStack() as resources:
-        if viewer_factory is not None:
-            viewer = resources.enter_context(viewer_factory())
-        publisher = _TrackingPublisher(viewer) if viewer else None
-        selection = _StreamSelection(stream_id)
-        count = tracked_total = rejected_total = 0
-        with (
-            (output / "tracks.jsonl").open("x") as out,
-            (capture / "events.jsonl").open() as events,
-        ):
-            for line in events:
-                event = json.loads(line)
-                if not selection.accepts(event):
-                    continue
-                row, overlay_jpeg, overlay_size = _track_event(
-                    tracker, capture, event, config, display_rotation, count
-                )
-                overlay = f"overlays/{count:06d}.jpg"
-                (output / overlay).write_bytes(overlay_jpeg)
-                row["overlay_path"] = overlay
-                # Parsing into the typed record validates the row before writing.
-                frame = TrackFrame.from_json(row)
-                out.write(json.dumps(frame.to_json(), allow_nan=False) + "\n")
-                if publisher:
-                    publisher.publish(row, event, overlay_jpeg, overlay_size)
-                count += 1
-                tracked_total += row["tracked"]
-                rejected_total += row["rejected_flow"] + row["rejected_geometry"]
-                if max_frames is not None and count >= max_frames:
-                    break
-        if not count:
-            raise ValueError("No camera frames for selected stream")
-        report = {
-            "frames": count,
-            "stream_id": selection.stream_id,
-            "segments": tracker.segment,
-            "mean_tracked": tracked_total / count,
-            "rejected_correspondences": rejected_total,
-            "config": asdict(config),
-            "display_rotation_clockwise_deg": display_rotation,
-            "status": "complete",
-            "scope": TRACKING_SCOPE,
-        }
-        (output / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
-        return report
-
-
-class _StreamSelection:
-    """Accept camera events of one stream: the given one, or the first seen."""
-
-    def __init__(self, stream_id: str | None) -> None:
-        self.stream_id = stream_id
-
-    def accepts(self, event: dict[str, Any]) -> bool:
-        """True for camera events of the selected stream."""
-        if event["type"] != "CameraSample":
-            return False
-        if self.stream_id is None:
-            self.stream_id = event["stream_id"]
-        return event["stream_id"] == self.stream_id
-
-
-def _track_event(
-    tracker: FeatureTracker,
-    capture: Path,
-    event: dict[str, Any],
-    config: TrackingConfig,
-    display_rotation: int,
-    count: int,
-) -> tuple[dict[str, Any], bytes, tuple[int, int]]:
-    """Track one camera event; return (row, overlay JPEG bytes, overlay (w, h))."""
-    import cv2 as cv
-
-    image = _read_verified_image(capture, event)
-    height, width = image.shape[:2]
-    image = _resize_for_tracking(image, config.max_width)
-    row, trails = tracker.process(
-        cv.cvtColor(image, cv.COLOR_BGR2GRAY),
-        stream_id=event["stream_id"],
-        source_time_ns=event["source_time_ns"],
-    )
-    # Record pixel scales so tracks can be related to stored pixels.
-    row.update(
-        source_time_ns=event["source_time_ns"],
-        received_monotonic_ns=event["received_monotonic_ns"],
-        stream_id=event["stream_id"],
-        original_size=[width, height],
-        tracking_size=[image.shape[1], image.shape[0]],
-        pixel_scale_xy=[image.shape[1] / width, image.shape[0] / height],
-    )
-    row["display_rotation_clockwise_deg"] = display_rotation
-    overlay = _draw_overlay(image, trails, row, display_rotation, count)
-    ok, encoded = cv.imencode(".jpg", overlay)
-    if not ok:
-        raise ValueError("Overlay encoding failed")
-    return row, encoded.tobytes(), (overlay.shape[1], overlay.shape[0])
-
-
-def _read_verified_image(capture: Path, event: dict[str, Any]) -> Array:
-    """Decode a camera asset after checking containment, size and SHA-256."""
-    import cv2 as cv
-    import numpy as np
-
-    target = (capture / event["image_path"]).resolve()
-    if not target.is_relative_to(capture.resolve()):
-        raise ValueError("Image path escapes capture")
-    data = target.read_bytes()
-    if (
-        len(data) != event["image_size_bytes"]
-        or sha256(data).hexdigest() != event["image_sha256"]
-    ):
-        raise ValueError("Camera asset integrity failure")
-    image = cv.imdecode(np.frombuffer(data, dtype=np.uint8), cv.IMREAD_COLOR)
-    if image is None:
-        raise ValueError("Cannot decode camera image")
-    return image
-
-
-def _resize_for_tracking(image: Array, max_width: int) -> Array:
-    """Shrink wide images to limit cost; never upscale small frames."""
-    import cv2 as cv
-
-    height, width = image.shape[:2]
-    scale = min(1.0, max_width / width)
-    return cv.resize(
-        image,
-        (round(width * scale), round(height * scale)),
-        interpolation=cv.INTER_AREA,
-    )
-
-
-def _draw_overlay(
-    image: Array,
-    trails: list[Trail],
-    row: dict[str, Any],
-    display_rotation: int,
-    count: int,
-) -> Array:
-    """Draw motions and tracks on `image`, rotate for display, add a caption.
-
-    Rotation is applied only to the rendered overlay. Serialized coordinates
-    remain in the tracking frame, independent of presentation settings.
-    """
-    import cv2 as cv
-
-    for a, b in trails:
-        cv.line(
-            image,
-            tuple(round(v) for v in a),
-            tuple(round(v) for v in b),
-            SURVIVING_COLOR,
-            1,
-        )
-    for track in row["tracks"]:
-        xy = tuple(round(v) for v in track["xy"])
-        color = SURVIVING_COLOR if track["age_frames"] > 1 else NEW_COLOR
-        cv.circle(image, xy, 2, color, -1)
-    if display_rotation:
-        rotations = {
-            90: cv.ROTATE_90_CLOCKWISE,
-            180: cv.ROTATE_180,
-            270: cv.ROTATE_90_COUNTERCLOCKWISE,
-        }
-        image = cv.rotate(image, rotations[display_rotation])
-    cv.putText(
-        image,
-        f"frame {count} tracked {row['tracked']} new {row['added']}",
-        (8, 20),
-        cv.FONT_HERSHEY_SIMPLEX,
-        0.45,
-        TEXT_COLOR,
-        1,
-    )
-    return image
-
-
-class _TrackingPublisher:
-    """Send overlays and per-frame track counts to a viewer on a receive clock."""
-
-    COUNTS = ("tracked", "added", "rejected_flow", "rejected_geometry")
-
-    def __init__(self, viewer: ViewerClient) -> None:
-        from fusion_viewer import RunSpec
-
-        self.viewer = viewer
-        self.origin: int | None = None
-        self.run = viewer.register_run(
-            RunSpec(
-                "feature_tracking", "Image feature tracking; no camera pose estimate"
-            )
-        )
-
-    def publish(
-        self,
-        row: dict[str, Any],
-        event: dict[str, Any],
-        overlay_jpeg: bytes,
-        overlay_size: tuple[int, int],
-    ) -> None:
-        """Publish one overlay and its counts, timed from the first receive."""
-        from fusion_viewer import ImageSample, SampleTime, ScalarSample
-
-        if self.origin is None:
-            self.origin = event["received_monotonic_ns"]
-        stamp = SampleTime(
-            f"segment_{row['segment']}",
-            "receive",
-            event["received_monotonic_ns"] - self.origin,
-        )
-        width, height = overlay_size
-        self.viewer.publish(
-            self.run,
-            ImageSample(
-                entity_id="rgb/tracks",
-                time=stamp,
-                width=width,
-                height=height,
-                encoding="image/jpeg",
-                data=overlay_jpeg,
-            ),
-        )
-        for key in self.COUNTS:
-            self.viewer.publish(
-                self.run,
-                ScalarSample(
-                    entity_id=f"signals/tracking/{key}",
-                    time=stamp,
-                    value=row[key],
-                    units="features",
-                ),
-            )

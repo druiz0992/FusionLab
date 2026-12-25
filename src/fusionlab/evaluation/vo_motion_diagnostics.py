@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
+from fusionlab.vision.odometry.pnp import PNP_INLIER_THRESHOLD_PX, passes_support_gates
 from fusionlab.vision.tracks import TrackFrame
 
 if TYPE_CHECKING:
@@ -68,10 +69,6 @@ MAP_BASIS = (
     "acceptance counts."
 )
 
-# Same support gate as the estimator: 3 px, at least 20 inliers and 50%.
-INLIER_THRESHOLD_PX = 3.0
-MIN_SUPPORT_INLIERS = 20
-MIN_SUPPORT_RATIO = 0.5
 # Points must be at least this far in front of the camera to count.
 MIN_DEPTH = 1e-8
 # CV needs two accepted poses at most this far apart, extrapolated at most this far.
@@ -210,7 +207,7 @@ def evaluate_pose(
         )
         * focal
     )
-    inliers = valid & (errors <= INLIER_THRESHOLD_PX)
+    inliers = valid & (errors <= PNP_INLIER_THRESHOLD_PX)
     finite = errors[np.isfinite(errors)]
     depths = camera[inliers, 2]
     return {
@@ -801,11 +798,8 @@ def write_findings(output: Path) -> dict[str, Any]:
 
 
 def _passes_support_gates(metrics: dict[str, Any]) -> bool:
-    """Would this hypothesis pass the estimator's 20-inlier / 50% gates?"""
-    return (
-        metrics.get("inliers_3px", 0) >= MIN_SUPPORT_INLIERS
-        and metrics["inlier_ratio"] >= MIN_SUPPORT_RATIO
-    )
+    """Would this hypothesis pass the estimator's support gates?"""
+    return passes_support_gates(metrics.get("inliers_3px", 0), metrics["inlier_ratio"])
 
 
 def _findings(rows: list[dict[str, Any]]) -> dict[str, Any]:

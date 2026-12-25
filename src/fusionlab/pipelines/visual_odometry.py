@@ -1,7 +1,8 @@
 """Run monocular VO over a tracks.jsonl file and save poses and reports.
 
 Orchestration only: it wires the estimator, optional viewer replay and
-evaluation reports together. Estimation logic lives in visual_odometry.py.
+evaluation reports together. Estimation logic lives in
+`fusionlab.vision.odometry.visual_odometry`.
 """
 
 import json

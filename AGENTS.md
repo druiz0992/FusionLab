@@ -68,8 +68,10 @@ or historical analysis outputs to get oriented; use [data/README.md](data/README
   estimation (`fusionlab`) and visualization (`fusion_viewer`) separate. The
   viewer must not import the other two. Within `fusionlab`, use the grouped
   modules (`recordings`, `inertial`, `vision`, `vision/odometry`, `evaluation`,
-  `visualization`); keep CLI entry points at the package root and thin.
-  Diagnostic evaluation must not feed estimator decisions.
+  `visualization`, `pipelines`); keep CLI entry points at the package root and
+  thin. Each group imports only the groups below it (algorithms never import
+  reports, displays or pipelines; `tests/unit/test_import_layers.py` checks
+  this), so diagnostic evaluation cannot feed estimator decisions.
 - Keep optional heavy dependencies (OpenCV, SciPy, Rerun, Matplotlib) lazily
   imported where they currently are.
 - Do not edit generated Protobuf by hand; regenerate it (see
