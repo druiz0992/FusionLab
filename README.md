@@ -200,6 +200,38 @@ with `SOURCE=data/benchmarks/euroc/source/MH_01_easy` and
 the report: [benchmarking](docs/7_benchmarking.md). The external ORB-SLAM3 driver:
 [benchmarks/orbslam3](benchmarks/orbslam3/README.md).
 
+### Record away from the laptop (Stray Scanner + Dropbox)
+
+When you only have the phone, record with the free
+[Stray Scanner](https://github.com/strayrobots/scanner) app instead of
+SensorStream. It records on the phone, and Apple's own tracking (ARKit) gives a
+reference path to score VO against. ARKit is not true ground truth, but it is
+good enough to see whether VO follows the walk.
+
+1. Record in Stray Scanner.
+2. In the app, share the recording and save it to Dropbox, in the `FusionLab`
+   folder (any subfolder works; a `.zip` works too).
+3. Wait. The laptop checks every 10 minutes. Results appear in
+   `FusionLab/results/<name>/` on Dropbox: open `STATUS.txt` first (OK or
+   FAILED and why), then `report.md` and `trajectory.svg`.
+
+On the laptop this is `scripts/process_inbox.py`, run by cron. It waits until
+Dropbox reports "Up to date" and the recording has not changed for 5 minutes,
+moves it to `data/sessions/stray/<name>/source` (freeing Dropbox space), and
+runs `import-stray` → `track-features --display-rotation 0` →
+`visual-odometry --seed 0` (default stride 5) → `evaluate-trajectory`. A failed
+recording stays in Dropbox and is not retried until it changes. Its log is in
+`~/.local/state/fusionlab/inbox.log`.
+
+Run the same steps by hand on one recording:
+
+```bash
+fusionlab import-stray path/to/recording --output-dir data/sessions/stray/walk/capture
+```
+
+then continue as in [Track features](#4-track-features) with `--display-rotation 0`.
+Not imported yet: the IMU (`imu.csv`) and LiDAR depth.
+
 ### IMU baselines
 
 These are separate baselines, not sensor fusion, and they do not feed VO.
@@ -336,6 +368,12 @@ are compared).
 
 **`import-euroc SOURCE`**: `--output-dir` (required). `SOURCE` is an extracted ASL
 sequence or its `mav0/` folder.
+
+**`import-stray SOURCE`**: `--output-dir` (required), `--pose-axes` (camera axes of
+the recorded poses: `opencv` = x right, y down, z forward, which is what Stray
+writes; `arkit` = x right, y up, z backward) [opencv]. `SOURCE` is a Stray Scanner recording folder (`rgb.mp4`,
+`odometry.csv`). Writes frames as JPEG, intrinsics at the video's resolution
+(lens distortion set to zero) and the ARKit poses as `groundtruth.json`.
 
 **`evaluate-trajectory RUN_DIR`**: `--groundtruth`, `--output-dir` (required),
 `--max-gap-ms` (largest ground-truth gap to interpolate) [50], `--rpe-delta-s`

@@ -1,4 +1,4 @@
-"""Commands that read recordings: IMU replay and EuRoC import."""
+"""Commands that read recordings: IMU replay, and EuRoC and Stray Scanner import."""
 
 import argparse
 import asyncio
@@ -34,6 +34,21 @@ def register(commands: Commands) -> None:
     euroc.add_argument("--output-dir", type=Path, required=True)
     euroc.set_defaults(handler=run_import_euroc)
 
+    stray = commands.add_parser(
+        "import-stray",
+        help="Import a Stray Scanner iPhone recording (video, ARKit poses)",
+    )
+    stray.add_argument("source", type=Path, help="Recording folder with rgb.mp4")
+    stray.add_argument("--output-dir", type=Path, required=True)
+    stray.add_argument(
+        "--pose-axes",
+        choices=("arkit", "opencv"),
+        default="opencv",
+        help="Camera axes of the recorded poses (opencv: x right, y down, "
+        "z forward, as Stray writes them; arkit: x right, y up, z back)",
+    )
+    stray.set_defaults(handler=run_import_stray)
+
 
 def run_replay(args: argparse.Namespace) -> None:
     """Print a capture's IMU samples at the recorded pace (times `--speed`)."""
@@ -61,3 +76,12 @@ def run_import_euroc(args: argparse.Namespace) -> None:
     from fusionlab.recordings.euroc import import_sequence
 
     print(json.dumps(import_sequence(args.source, args.output_dir), indent=2))
+
+
+def run_import_stray(args: argparse.Namespace) -> None:
+    """Convert a Stray Scanner recording into a FusionLab capture and print
+    its metadata."""
+    from fusionlab.recordings.stray import import_recording
+
+    metadata = import_recording(args.source, args.output_dir, pose_axes=args.pose_axes)
+    print(json.dumps(metadata, indent=2))
