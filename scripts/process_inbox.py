@@ -17,10 +17,12 @@ What one run does:
 3. For each new recording: moves it out of Dropbox into
    `data/sessions/stray/<name>/source` (this frees Dropbox space; a `.zip` is
    extracted there, refusing unsafe paths and links), then runs
-   import-stray → track-features → visual-odometry → evaluate-trajectory
-   against the ARKit reference poses.
-4. Writes `results/<name>/`: `STATUS.txt` (OK or FAILED and why), `report.md`,
-   `trajectory.svg`, `summary.json` and `log.txt`. A failed recording stays in
+   import-stray → track-features, then visual-odometry → evaluate-trajectory
+   against the ARKit reference poses once per entry of VARIANTS, so settings
+   can be compared on every walk.
+4. Writes `results/<name>/`: `STATUS.txt` (OK or FAILED and why, and one
+   summary per variant), `log.txt`, and per variant a folder with `report.md`,
+   `trajectory.svg` and `summary.json`. A failed recording stays in
    the inbox and is not retried until it changes.
 
 Only one run works at a time (a lock file); a run that finds the lock taken
@@ -55,6 +57,13 @@ MAX_UNZIPPED_BYTES = 20 * 1024**3
 # Longest any one pipeline step may run (seconds).
 STEP_TIMEOUT_S = 3 * 3600
 LOG_TAIL_LINES = 40
+# VO settings run on every recording: folder name → visual-odometry options.
+VARIANTS: dict[str, list[str]] = {
+    "baseline": [],
+    "refinement": ["--landmark-policy", "refinement"],
+    # Works best on every camera frame (docs/3_experiment_results.md).
+    "first-view-full-rate": ["--landmark-policy", "first-view", "--stride", "1"],
+}
 DROPBOX_CLI = Path.home() / ".local/bin/dropbox.py"
 
 
@@ -157,8 +166,9 @@ def process(recording: Path, results_root: Path, sessions: Path) -> bool:
     try:
         source = _take_recording(recording, session / "source")
         _pipeline(source, session, log)
-        _publish(session / "analysis/eval", results)
-        _write_status(results, "OK", _short_summary(results / "summary.json"))
+        for variant in VARIANTS:
+            _publish(session / "analysis" / variant / "eval", results / variant)
+        _write_status(results, "OK", _comparison(results))
         if is_zip:
             recording.unlink()  # last step: its contents are in the session
         _log(f"done {name}")
@@ -208,86 +218,96 @@ def extract_zip(archive: Path, destination: Path) -> None:
 
 
 def _pipeline(source: Path, session: Path, log: Path) -> None:
-    """Run import-stray and the analysis commands, logging their output."""
+    """Import and track once, then run and score VO with every variant."""
     capture, analysis = session / "capture", session / "analysis"
-    steps = [
-        ["import-stray", source, "--output-dir", capture],
-        [
-            "track-features",
-            capture,
-            "--output-dir",
-            analysis / "tracks",
-            "--display-rotation",
-            "0",
-        ],
-        [
+    tracks = analysis / "tracks"
+    _run_step(log, "import-stray", source, "--output-dir", capture)
+    _run_step(
+        log,
+        "track-features",
+        capture,
+        "--output-dir",
+        tracks,
+        "--display-rotation",
+        0,
+    )
+    for variant, options in VARIANTS.items():
+        run = analysis / variant
+        _run_step(
+            log,
             "visual-odometry",
             "--tracks",
-            analysis / "tracks/tracks.jsonl",
+            tracks / "tracks.jsonl",
             "--calibration",
             capture / "calibration.json",
             "--output-dir",
-            analysis / "vo",
+            run / "vo",
             "--seed",
-            "0",
-        ],
-        [
+            0,
+            *options,
+        )
+        _run_step(
+            log,
             "evaluate-trajectory",
-            analysis / "vo",
+            run / "vo",
             "--groundtruth",
             capture / "groundtruth.json",
             "--output-dir",
-            analysis / "eval",
-        ],
-    ]
-    for step in steps:
-        command = [sys.executable, "-m", "fusionlab", *map(str, step)]
-        with log.open("a") as output:
-            output.write(f"\n$ fusionlab {' '.join(map(str, step))}\n")
-            output.flush()
-            result = subprocess.run(
-                command,
-                cwd=ROOT,
-                env={
-                    **os.environ,
-                    "PYTHONPATH": str(ROOT / "src"),
-                    "MPLBACKEND": "Agg",
-                },
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                timeout=STEP_TIMEOUT_S,
-            )
-        if result.returncode != 0:
-            raise RuntimeError(f"{step[0]} failed (exit code {result.returncode})")
+            run / "eval",
+        )
+
+
+def _run_step(log: Path, *arguments: str | int | Path) -> None:
+    """Run one `fusionlab` command, appending its output to the log."""
+    words = [str(argument) for argument in arguments]
+    with log.open("a") as output:
+        output.write(f"\n$ fusionlab {' '.join(words)}\n")
+        output.flush()
+        result = subprocess.run(
+            [sys.executable, "-m", "fusionlab", *words],
+            cwd=ROOT,
+            env={**os.environ, "PYTHONPATH": str(ROOT / "src"), "MPLBACKEND": "Agg"},
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            timeout=STEP_TIMEOUT_S,
+        )
+    if result.returncode != 0:
+        raise RuntimeError(f"{words[0]} failed (exit code {result.returncode})")
 
 
 def _publish(evaluation: Path, results: Path) -> None:
     """Copy the evaluation report, plot and summary to the results folder."""
+    results.mkdir()
     for name in ("report.md", "trajectory.svg", "summary.json"):
         if (evaluation / name).exists():
             shutil.copy2(evaluation / name, results / name)
 
 
-def _short_summary(path: Path) -> str:
-    """A few plain lines from the evaluation summary for STATUS.txt."""
-    summary = json.loads(path.read_text())
-    lines = [
-        f"Frames: {summary['processed_frames']}, tracked: {summary['tracked_frames']}"
-        f" ({summary['tracking_frame_fraction']:.0%})",
-        f"Tracking losses: {summary['continuity']['tracking_losses']}",
+def _comparison(results: Path) -> str:
+    """The variants' headline numbers, one block each, for STATUS.txt."""
+    blocks = [
+        f"[{variant}]\n{_short_summary(results / variant / 'summary.json')}"
+        for variant in VARIANTS
     ]
-    for segment in summary["segments"]:
-        if segment.get("alignment_status") != "aligned":
-            continue
-        line = (
-            f"Segment {segment['segment']}: {segment['span_s']:.1f} s, "
-            f"position error (RMSE) {segment['position_rmse_m'] * 100:.1f} cm"
-        )
-        rpe = segment.get("relative_pose_error", {}).get("rotation_deg") or {}
-        if "median" in rpe:
-            line += f", rotation drift per second (median) {rpe['median']:.2f} deg"
-        lines.append(line)
-    lines.append("Reference: ARKit tracking, not ground truth. Details in report.md.")
+    blocks.append("Reference: ARKit tracking, not ground truth.")
+    return "\n\n".join(blocks)
+
+
+def _short_summary(path: Path) -> str:
+    """A few plain lines from one evaluation summary."""
+    summary = json.loads(path.read_text())
+    continuity = summary["continuity"]
+    longest = continuity["longest_tracked_segment_span_s"] or 0.0
+    lines = [
+        f"Tracked: {summary['tracking_frame_fraction']:.0%} of "
+        f"{summary['processed_frames']} frames",
+        f"Tracking losses: {continuity['tracking_losses']}",
+        f"Longest unbroken stretch: {longest:.1f} s",
+    ]
+    # Null when no stretch lasts long enough to compare motion over 1 s.
+    rotation = summary["relative_pose_error"]["rotation_deg"]
+    if rotation is not None:
+        lines.append(f"Rotation error over 1 s (median): {rotation['median']:.2f} deg")
     return "\n".join(lines)
 
 

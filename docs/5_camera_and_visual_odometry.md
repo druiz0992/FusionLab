@@ -202,7 +202,7 @@ questions, so `--help` choices come straight from the registries:
 | --- | --- | --- |
 | `POSE_ACCEPTANCE` | `baseline`, `refined` | Refine the PnP pose after the support gates (baseline) or before recounting support (refined) |
 | `KEYFRAME_POLICIES` | `baseline`, `parallax` | When to triangulate against the reference keyframe (`decide()`) |
-| `LANDMARK_POLICIES` | `baseline`, `validation`, `refinement`, `multiview` | Two switches: third-view validation of new landmarks, and multiview position refinement (`multiview` = both) |
+| `LANDMARK_POLICIES` | `baseline`, `validation`, `refinement`, `multiview`, `first-view` | Three switches: third-view validation of new landmarks, multiview position refinement (`multiview` = both), and triangulating each track against its own first view instead of the shared reference keyframe (`first-view` = this plus refinement) |
 
 To add a variant, register a new `PoseAcceptance`/`LandmarkPolicy` entry, or a
 new class with `name`, `explicit` and `decide()` for a keyframe rule. Compare it

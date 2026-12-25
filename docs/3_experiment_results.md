@@ -148,6 +148,53 @@ default.** Angles use the runs' own estimated rotations (gyro agreement about
 0.5°). Reports: [textured](../data/sessions/walking_textured/20261018T131057.054271Z-8e72c47e/analysis/comparisons/map_maintenance/README.md),
 [original](../data/sessions/walking/20261017T183215.982977Z-45b7f9c2/analysis/comparisons/map_maintenance/README.md).
 
+## Triangulating from each track's first view
+
+Tested 2026-12-25. New landmarks used to be triangulated against one reference
+keyframe, typically one frame old, so the viewing rays were nearly parallel.
+`--landmark-policy first-view` triangulates each track against the frame where it
+was **first seen**, which gives it the widest angle available, and also refines
+positions like `refinement`. The 1° acceptance limit is unchanged.
+
+Walks: the two SensorStream walks above, plus two Stray Scanner walks (21 s and
+25 s) with ARKit poses as reference. Each setting ran five times per walk,
+skipping the first 0–4 camera frames. The table gives the median number of
+losses, with the lowest and highest in brackets.
+
+| Walk | Stride | baseline | `refinement` | `refinement` + `parallax` keyframes | **`first-view`** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stray 1 | 1 | 16 (15–17) | 6 (6–8) | 2 (2–2) | **0** (0–0) |
+| Stray 2 | 1 | 20 (20–20) | 9 (6–10) | 3 (2–4) | **1** (1–1) |
+| Original | 1 | 62 (61–63) | 32 (32–32) | 21 (21–24) | **11** (11–12) |
+| Textured | 1 | 51 (51–56) | 28 (28–30) | 23 (22–24) | **14** (14–16) |
+| Stray 1 | 5 | 10 (10–13) | 4 (2–5) | 4 (2–4) | **2** (2–3) |
+| Stray 2 | 5 | 16 (14–18) | 5 (4–6) | **4** (2–6) | 5 (4–6) |
+| Original | 5 | 48 (47–50) | 29 (28–30) | 30 (26–32) | **27** (23–28) |
+| Textured | 5 | 27 (25–31) | 17 (16–21) | 19 (17–21) | **14** (10–15) |
+
+- **At full rate it lost tracking least on all four walks**, with no overlap
+  between its range and any other in the table. At stride five the gain is smaller
+  and the ranges overlap.
+- **Accuracy is about the same as `refinement` + `parallax`,** not better. Over
+  1 s against ARKit at full rate: rotation median 0.31° and 1.25° (Stray 1, 2)
+  against 0.33° and 1.65°; translation 6 and 13 cm against 4 and 13 cm.
+- **Raising the acceptance limit was rejected.** `refinement` with a 2° limit had
+  more losses than with 1° in all eight cases (single runs). `first-view` lost
+  tracking more with 2° than with 1° in all eight, and with 3° in seven.
+- **First view without refinement was rejected:** between 26 % fewer and
+  7 % more losses than baseline (single runs). Adding `parallax` keyframes to `first-view` did not help either.
+
+**Fast turns are the largest remaining error.** On Stray 2 at full rate, one turn
+of about 60°/s (10–11.5 s) puts VO up to 20° off over 0.5 s, while ARKit and the
+integrated phone gyro agree within 0.6°. Over the whole walk VO's median
+difference from the gyro is 0.95° (0.24° on Stray 1). This is a diagnostic comparison, not sensor fusion.
+
+**Retained as the best candidate; not a default.** All four walks are development
+data: the choice was made on them, so it needs a walk not used here. ARKit is a
+reference, not ground truth. `--seed` did not change any result in these runs
+(poses were identical for seeds 0–2), so repeating seeds does not measure
+variation; shifting the start frame does.
+
 ## Simulated drone flight (quadlab)
 
 First run on simulated data with exact ground truth, 2026-12-25. quadlab (the

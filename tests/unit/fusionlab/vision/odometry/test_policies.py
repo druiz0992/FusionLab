@@ -25,18 +25,23 @@ class PolicyRegistryTests(unittest.TestCase):
             for name, policy in registry.items():
                 self.assertEqual(policy.name, name)
 
-    def test_landmark_policies_combine_two_independent_switches(self):
+    def test_landmark_policies_combine_independent_switches(self):
         flags = {
-            name: (policy.validate_third_view, policy.refine_positions)
+            name: (
+                policy.validate_third_view,
+                policy.refine_positions,
+                policy.from_first_view,
+            )
             for name, policy in LANDMARK_POLICIES.items()
         }
         self.assertEqual(
             flags,
             {
-                "baseline": (False, False),
-                "validation": (True, False),
-                "refinement": (False, True),
-                "multiview": (True, True),
+                "baseline": (False, False, False),
+                "validation": (True, False, False),
+                "refinement": (False, True, False),
+                "multiview": (True, True, False),
+                "first-view": (False, True, True),
             },
         )
         self.assertFalse(LANDMARK_POLICIES["baseline"].keeps_observations)

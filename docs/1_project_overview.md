@@ -135,6 +135,7 @@ src/fusionlab/
     calibrated_motion.py               calibrated pair-motion diagnostics
     odometry/
       visual_odometry.py               multiframe estimator (MonocularOdometry): the per-frame flow
+      first_views.py                   where each waiting track was first seen (first-view policy)
       landmark_map.py                  a segment's landmarks: admit, validate, refine, prune
       bundle_window.py                 when to run local bundle adjustment, and whether to keep it
       frame_result.py                  typed poses.jsonl records (FrameResult, TrackingStatus)

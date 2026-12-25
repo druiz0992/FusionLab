@@ -51,11 +51,14 @@ class LandmarkPolicy:
         landmarks that fail a later view are removed.
     refine_positions: re-estimate each landmark from its bounded observation
         history (first view plus four latest) whenever it is observed again.
+    from_first_view: triangulate each track against the view where it was first
+        seen, not against the reference keyframe (see first_views.py).
     """
 
     name: str
     validate_third_view: bool
     refine_positions: bool
+    from_first_view: bool = False
 
     @property
     def keeps_observations(self) -> bool:
@@ -68,6 +71,7 @@ LANDMARK_POLICIES: dict[str, LandmarkPolicy] = {
     "validation": LandmarkPolicy("validation", True, False),
     "refinement": LandmarkPolicy("refinement", False, True),
     "multiview": LandmarkPolicy("multiview", True, True),
+    "first-view": LandmarkPolicy("first-view", False, True, from_first_view=True),
 }
 
 

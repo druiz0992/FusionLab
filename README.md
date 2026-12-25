@@ -213,13 +213,15 @@ good enough to see whether VO follows the walk.
    folder (any subfolder works; a `.zip` works too).
 3. Wait. The laptop checks every 10 minutes. Results appear in
    `FusionLab/results/<name>/` on Dropbox: open `STATUS.txt` first (OK or
-   FAILED and why), then `report.md` and `trajectory.svg`.
+   FAILED and why, with the main numbers), then `report.md` and
+   `trajectory.svg` in the folder of each VO setting.
 
 On the laptop this is `scripts/process_inbox.py`, run by cron. It waits until
 Dropbox reports "Up to date" and the recording has not changed for 5 minutes,
 moves it to `data/sessions/stray/<name>/source` (freeing Dropbox space), and
-runs `import-stray` → `track-features --display-rotation 0` →
-`visual-odometry --seed 0` (default stride 5) → `evaluate-trajectory`. A failed
+runs `import-stray` → `track-features --display-rotation 0`, then
+`visual-odometry` → `evaluate-trajectory` once per setting listed in `VARIANTS`
+in the script, so settings can be compared on every walk. A failed
 recording stays in Dropbox and is not retried until it changes. Its log is in
 `~/.local/state/fusionlab/inbox.log`.
 
@@ -349,7 +351,7 @@ whose `accepted_images` replace stride sampling).
 | --- | --- |
 | `--pose-acceptance` | [`baseline`], `refined` |
 | `--keyframe-policy` | [`baseline`], `parallax` |
-| `--landmark-policy` | [`baseline`], `validation`, `refinement`, `multiview` |
+| `--landmark-policy` | [`baseline`], `validation`, `refinement`, `multiview`, `first-view` |
 | `--bundle-adjustment` | off unless given |
 | `--stride` | [5] (use 1 on EuRoC) |
 | `--seed` | [0] |

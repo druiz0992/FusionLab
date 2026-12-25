@@ -43,7 +43,7 @@ Independent IMU experiments and gyro diagnostic plots do not constitute fusion.
 | ID | Problem, in plain words | Tried so far | Next |
 | --- | --- | --- | --- |
 | L1 | Tracking is lost often: the pose fails the support gates | Failure reports; trying pose acceptance and keyframe variants | Test on data with ground truth (EuRoC, quadlab) and against ORB-SLAM3; look at the frames just before losses |
-| L2 | Landmarks are made from views too close together, so their distances are poor and the map runs out ("starves") | Third-view validation; refining landmark positions; `diagnose-map` (2026-10-21) showed that keyframes too close together starve the map | Triangulate each track against its own first view; check parallax keyframes on ground truth |
+| L2 | Landmarks are made from views too close together, so their distances are poor and the map runs out ("starves") | Third-view validation; refining landmark positions; `diagnose-map` (2026-10-21) showed that keyframes too close together starve the map | Validate `first-view` triangulation on new walks; check parallax keyframes on ground truth |
 | L3 | Bundle adjustment fits the window better but often makes the current frame fit its whole map worse | Robust local BA with fixed anchor poses; updates that make the current frame worse are refused | Make the window's goal agree with the whole map; don't just remove the guard |
 | L4 | Some poses jump, and the constant-velocity check can't tell if the jump is wrong | Comparing pose guesses on the same map; image reports of the largest jumps | Review jumps with weak support or rotation that disagrees with the gyro; test on other recordings |
 | L5 | Camera calibration and sensor timing are uncertain | Checkerboard fit; depth units measured by experiment; gyro angle checks | Validate the calibration on a new capture; measure camera-to-IMU rotation and time offset; align RGB and depth |
@@ -154,11 +154,13 @@ experiment results.
    before accumulating more phone-specific tweaks.
 2. Map maintenance (diagnosed 2026-10-21, [results](3_experiment_results.md#map-maintenance-at-full-rate)):
    losses are mostly map starvation from 1–2-frame triangulation baselines while
-   usable parallax goes unused. Next action: add per-track triangulation (each
-   track triangulated against its own first observation once its angle passes
-   the gate) as an opt-in landmark variant; compare it with baseline and
-   `parallax` keyframes at full rate on both walks with `diagnose-map` and the
-   ORB timeline. Candidates after that: bootstrap hysteresis for single-frame
+   usable parallax goes unused. Per-track triangulation was added on 2026-12-25
+   as `--landmark-policy first-view` and roughly halves the remaining losses at
+   full rate ([results](3_experiment_results.md#triangulating-from-each-tracks-first-view)).
+   Next action: validate it on walks not used to choose it
+   (`scripts/process_inbox.py` scores every new one). The largest remaining error
+   is fast turns, where the gyro is far better than VO. Candidates after that:
+   bootstrap hysteresis for single-frame
    segments in hard windows, and culling/re-refining drifting older landmarks.
    `parallax` keyframes stay a candidate until EuRoC shows accuracy.
 3. Validate on a separate recording. Gate any new default on continuity, geometric

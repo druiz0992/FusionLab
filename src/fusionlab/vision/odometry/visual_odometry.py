@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from fusionlab.vision.calibrated_motion import estimate_motion
 from fusionlab.vision.odometry.bundle_window import BundleCorrection, LocalBundleWindow
+from fusionlab.vision.odometry.first_views import FirstViews
 from fusionlab.vision.odometry.frame_result import FrameResult
 from fusionlab.vision.odometry.landmark_map import (
     MIN_MAP_CORRESPONDENCES,
@@ -180,6 +181,7 @@ class MonocularOdometry:
         self.segment = 0
         # Segment map and BA window, cleared by `_clear_map`.
         self.map = LandmarkMap(self.landmark_policy)
+        self.first_views = FirstViews()  # used by `from_first_view` policies
         self.bundle = LocalBundleWindow()
         # Continuity checks: last tracking geometry and source timestamp.
         self.geometry: tuple[Any, ...] | None = None
@@ -258,6 +260,7 @@ class MonocularOdometry:
         """Drop the pose and every landmark structure of the current segment."""
         self.pose = None
         self.map.clear()
+        self.first_views.clear()
         self.bundle.clear()
 
     def _start_record(self, row: TrackFrame, points: Rays) -> dict[str, Any]:
@@ -324,6 +327,9 @@ class MonocularOdometry:
             return False
         self.segment += 1
         self.reference = _Keyframe(points, pose.copy())
+        if self.landmark_policy.from_first_view:
+            self.first_views.update(anchor.points, _origin_pose(), self.map.mapped)
+            self.first_views.update(points, pose, self.map.mapped)
         record["bootstrap_origin_received_monotonic_ns"] = (
             anchor.row.received_monotonic_ns
         )
@@ -370,18 +376,42 @@ class MonocularOdometry:
         *,
         bootstrap: bool = False,
     ) -> None:
+        """Triangulate new tracks between two views, with fresh counts."""
+        self.triangulation_diagnostics = TriangulationCounts()
+        self._triangulate_pair(
+            points_a, pose_a, points_b, pose_b, focal, bootstrap=bootstrap
+        )
+
+    def _triangulate_from_first_views(
+        self, points: Rays, pose: Array, focal: float
+    ) -> None:
+        """Triangulate each waiting track against its own first view."""
+        self.triangulation_diagnostics = TriangulationCounts()
+        for view in self.first_views.views:
+            self._triangulate_pair(view.points, view.pose, points, pose, focal)
+
+    def _triangulate_pair(
+        self,
+        points_a: Rays,
+        pose_a: Array,
+        points_b: Rays,
+        pose_b: Array,
+        focal: float,
+        *,
+        bootstrap: bool = False,
+    ) -> None:
         """Triangulate new track IDs seen in both views; admit the good ones.
 
         A candidate is admitted when it has positive depth in both cameras,
         reprojects within TRIANGULATION_MAX_ERROR_PX in both views, and its
-        rays meet at MIN_TRIANGULATION_PARALLAX_DEG or more. Counts per outcome
-        are kept in `triangulation_diagnostics`.
+        rays meet at MIN_TRIANGULATION_PARALLAX_DEG or more. Outcomes are added
+        to `triangulation_diagnostics`.
         """
         import numpy as np
 
         identifiers = self.map.new_ids(points_a, points_b)
-        counts = TriangulationCounts(candidates=len(identifiers))
-        self.triangulation_diagnostics = counts
+        counts = self.triangulation_diagnostics
+        counts.candidates += len(identifiers)
         if not identifiers:
             return
         a = np.array([points_a[key] for key in identifiers])
@@ -622,8 +652,15 @@ class MonocularOdometry:
         if self.keyframe_policy.explicit:
             record["keyframe_decision"] = decision
         if decision["selected"]:
-            self._triangulate(reference.points, reference.pose, points, pose, focal)
+            if self.landmark_policy.from_first_view:
+                self._triangulate_from_first_views(points, pose, focal)
+            else:
+                self._triangulate(reference.points, reference.pose, points, pose, focal)
             record["triangulation"] = asdict(self.triangulation_diagnostics)
+        if self.landmark_policy.from_first_view:
+            self.first_views.update(
+                points, pose, self.map.mapped.keys() | self.map.pending.keys()
+            )
         record["landmarks_added"] = len(self.map.mapped) - old_count
         if (
             (self.keyframe_policy.explicit and decision["selected"])
@@ -683,6 +720,7 @@ class MonocularOdometry:
         is no marginalization, and saved output poses are never rewritten.
         """
         self.map.adopt_bundle_adjustment(correction.landmarks, correction.corrected)
+        self.first_views.correct_poses(correction.corrected)
         reference = self._reference_keyframe
         corrected = correction.corrected(reference.pose)
         if corrected is not None:
