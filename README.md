@@ -232,12 +232,27 @@ Run the same steps by hand on one recording:
 fusionlab import-stray path/to/recording --output-dir data/sessions/stray/walk/capture
 ```
 
-then continue as in [Track features](#4-track-features) with `--display-rotation 0`.
-Not imported yet: the IMU (`imu.csv`) and LiDAR depth.
+On the phone it was measured with, add
+`--lens data/calibrations/iphone17pro_stray_lens.json` to correct lens distortion
+([how it was measured](docs/5_camera_and_visual_odometry.md#stray-scanner-lens)).
+
+Then continue as in [Track features](#4-track-features) with `--display-rotation 0`.
+To guide VO's turns with the phone's gyro, add `--gyro` and the capture
+([how it works](docs/5_camera_and_visual_odometry.md#optional-guiding-turns-with-the-gyro)):
+
+```bash
+CAPTURE=data/sessions/stray/walk/capture
+fusionlab visual-odometry --tracks "$CAPTURE/analysis/runs/tracks/tracks.jsonl" \
+  --calibration "$CAPTURE/calibration.json" --landmark-policy first-view --stride 1 \
+  --gyro "$CAPTURE" --output-dir "$CAPTURE/analysis/runs/vo_gyro"
+```
+
+Not imported yet: LiDAR depth.
 
 ### IMU baselines
 
-These are separate baselines, not sensor fusion, and they do not feed VO.
+These are separate baselines, not sensor fusion, and they do not feed VO
+(`visual-odometry --gyro` is separate).
 
 ```bash
 fusionlab orientation "$CAPTURE" --viewer                      # gyro integration vs phone orientation
@@ -354,6 +369,8 @@ whose `accepted_images` replace stride sampling).
 | `--keyframe-policy` | [`baseline`], `parallax` |
 | `--landmark-policy` | [`baseline`], `validation`, `refinement`, `multiview`, `first-view` |
 | `--bundle-adjustment` | off unless given |
+| `--gyro CAPTURE` | off unless given; experimental |
+| `--camera-from-imu FILE` | [`CAPTURE/camera_from_imu.json`]; JSON 3×3 rotation for `--gyro` |
 | `--stride` | [5] (use 1 on EuRoC) |
 | `--seed` | [0] |
 | `--max-frames`, `--viewer`, `--rrd` | quick tests and visualization |
@@ -374,9 +391,10 @@ sequence or its `mav0/` folder.
 
 **`import-stray SOURCE`**: `--output-dir` (required), `--pose-axes` (camera axes of
 the recorded poses: `opencv` = x right, y down, z forward, which is what Stray
-writes; `arkit` = x right, y up, z backward) [opencv]. `SOURCE` is a Stray Scanner recording folder (`rgb.mp4`,
+writes; `arkit` = x right, y up, z backward) [opencv], `--lens FILE` (this
+phone's measured lens distortion) [none]. `SOURCE` is a Stray Scanner recording folder (`rgb.mp4`,
 `odometry.csv`). Writes frames as JPEG, intrinsics at the video's resolution
-(lens distortion set to zero) and the ARKit poses as `groundtruth.json`.
+(lens distortion zero without `--lens`) and the ARKit poses as `groundtruth.json`.
 
 **`evaluate-trajectory RUN_DIR`**: `--groundtruth`, `--output-dir` (required),
 `--max-gap-ms` (largest ground-truth gap to interpolate) [50], `--rpe-delta-s`

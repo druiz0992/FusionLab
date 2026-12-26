@@ -26,6 +26,7 @@ from fusionlab.evaluation.motion_checks import (
     spatial_distribution,
 )
 from fusionlab.evaluation.vo_motion_report import write_html, write_findings
+from fusionlab.inertial.gyro_rotation import GyroRotation, checked_rotation
 from fusionlab.vision.tracks import TrackFrame
 
 if TYPE_CHECKING:
@@ -149,19 +150,7 @@ def _checked_camera_from_imu(
     camera_from_imu: Array | Sequence[Sequence[float]] | None,
 ) -> Array | None:
     """A proper 3×3 rotation array, or None; never an assumed identity."""
-    import numpy as np
-
-    if camera_from_imu is None:
-        return None
-    camera_from_imu = np.asarray(camera_from_imu, dtype=float)
-    if (
-        camera_from_imu.shape != (3, 3)
-        or not np.isfinite(camera_from_imu).all()
-        or not np.allclose(camera_from_imu.T @ camera_from_imu, np.eye(3), atol=1e-6)
-        or not np.isclose(np.linalg.det(camera_from_imu), 1.0, atol=1e-6)
-    ):
-        raise ValueError("camera-from-IMU must be a proper 3x3 rotation")
-    return camera_from_imu
+    return None if camera_from_imu is None else checked_rotation(camera_from_imu)
 
 
 def _rebuild_estimator(config: dict[str, Any]) -> MonocularOdometry:
@@ -175,9 +164,20 @@ def _rebuild_estimator(config: dict[str, Any]) -> MonocularOdometry:
         keyframe_policy=config.get("keyframe_policy", "baseline"),
         landmark_policy=config.get("landmark_policy", "baseline"),
         bundle_adjustment=config.get("bundle_adjustment", False),
+        rotation_source=_saved_gyro(config),
     )
     cv2.setRNGSeed(config.get("ransac_seed", 0))
     return tracker
+
+
+def _saved_gyro(config: dict[str, Any]) -> GyroRotation | None:
+    """The gyro that guided the saved run, or None for an images-only run."""
+    if config.get("gyro_capture") is None:
+        return None
+    alignment = config.get("camera_from_imu")
+    return GyroRotation.from_capture(
+        Path(config["gyro_capture"]), Path(alignment) if alignment else None
+    )
 
 
 def _saved_results(run_dir: Path) -> dict[int, dict[str, Any]]:

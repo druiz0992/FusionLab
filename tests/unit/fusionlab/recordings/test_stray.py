@@ -49,6 +49,7 @@ class StrayImportTests(unittest.TestCase):
     def test_imports_frames_calibration_and_reference(self):
         from fusionlab.recordings.stray import import_recording
         from fusionlab.evaluation.ground_truth import ReferenceTrajectory
+        from sensor_stream.inspection import load_capture
 
         np = self.np
         output = self.root / "capture"
@@ -64,6 +65,10 @@ class StrayImportTests(unittest.TestCase):
         )
         image = self.cv.imread(str(output / events[0]["image_path"]))
         self.assertEqual(image.shape[:2], (HEIGHT, WIDTH))
+        self.assertEqual((events[0]["width"], events[0]["height"]), (WIDTH, HEIGHT))
+        # The capture reader (used by calibrate-camera) accepts the import.
+        loaded = load_capture(output)[1]
+        self.assertEqual({e["file_check"] for e in loaded}, {"ok"})
         calibration = json.loads((output / "calibration.json").read_text())
         self.assertEqual(calibration["image_size"], [WIDTH, HEIGHT])
         np.testing.assert_allclose(calibration["camera_matrix"][0], [50.0, 0, 31.5])
@@ -79,6 +84,45 @@ class StrayImportTests(unittest.TestCase):
         np.testing.assert_allclose(pose[:3, 1], [-1, 0, 0], atol=1e-9)
         self.assertFalse((self.root / "capture.partial").exists())
 
+    def test_imu_is_merged_in_time_order_without_repeated_times(self):
+        from fusionlab.recordings.stray import import_recording
+
+        source = self.recording()
+        # The third row repeats a time and the fourth goes back: both dropped.
+        times = [100.05, 100.15, 100.15, 100.11, 100.25]
+        lines = ["timestamp, a_x, a_y, a_z, alpha_x, alpha_y, alpha_z"]
+        lines += [f"{t}, 0, -1, 0, 0.1, 0.2, {k}" for k, t in enumerate(times)]
+        (source / "imu.csv").write_text("\n".join(lines) + "\n")
+        output = self.root / "imu"
+        metadata = import_recording(source, output)
+        self.assertEqual(metadata["imu_samples"], 3)
+        self.assertEqual(metadata["imu_rows_dropped"], 2)
+        events = [
+            json.loads(line)
+            for line in (output / "events.jsonl").read_text().splitlines()
+        ]
+        stamps = [e["source_time_ns"] for e in events]
+        self.assertEqual(stamps, sorted(stamps))
+        imu = [e for e in events if e["type"] == "ImuSample"]
+        self.assertEqual([e["angular_velocity"][2] for e in imu], [0, 1, 4])
+        self.assertEqual(imu[0]["acceleration"], [0, -1, 0])
+        self.assertEqual(len(events) - len(imu), FRAMES)
+        rotation = self.np.array(
+            json.loads((output / "camera_from_imu.json").read_text())
+        )
+        # The phone's top edge (+y) is the unrotated image's left (-x), and out
+        # of the screen (+z) is behind the rear camera (-z).
+        self.np.testing.assert_array_equal(rotation @ [0, 1, 0], [-1, 0, 0])
+        self.np.testing.assert_array_equal(rotation @ [0, 0, 1], [0, 0, -1])
+
+        lines[1] = "100.05, 0, nan, 0, 0, 0, 0"
+        (source / "imu.csv").write_text("\n".join(lines) + "\n")
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            import_recording(source, self.root / "bad_imu")
+        (source / "imu.csv").write_text("timestamp, a_x\n1, 0\n")
+        with self.assertRaisesRegex(ValueError, "lacks columns"):
+            import_recording(source, self.root / "short_imu")
+
     def test_intrinsics_for_a_larger_image_are_scaled(self):
         from fusionlab.recordings.stray import import_recording
 
@@ -89,6 +133,34 @@ class StrayImportTests(unittest.TestCase):
             calibration["camera_matrix"][0], [50.0, 0, 31.5]
         )
         self.assertAlmostEqual(calibration["intrinsics_scaled_by"], 0.5)
+
+    def test_measured_lens_replaces_only_the_distortion(self):
+        from fusionlab.recordings.stray import import_recording
+
+        order = ["k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"]
+        lens = {
+            "image_size": [WIDTH * 2, HEIGHT * 2],  # same shape, other size
+            "distortion_coefficients": [0.1, 0, 0, 0, 0, 0.05, 0, 0],
+            "distortion_order": order,
+        }
+        path = self.root / "lens.json"
+        path.write_text(json.dumps(lens))
+        source = self.recording()
+        import_recording(source, self.root / "lens", lens=path)
+        calibration = json.loads((self.root / "lens/calibration.json").read_text())
+        self.assertEqual(
+            calibration["distortion_coefficients"], lens["distortion_coefficients"]
+        )
+        self.assertEqual(calibration["distortion_order"], order)
+        self.assertEqual(calibration["image_size"], [WIDTH, HEIGHT])
+        self.assertEqual(calibration["camera_matrix"][0][0], 50.0)
+
+        path.write_text(json.dumps(lens | {"image_size": [1920, 1080]}))
+        with self.assertRaisesRegex(ValueError, "different image shape"):
+            import_recording(source, self.root / "other_shape", lens=path)
+        path.write_text(json.dumps(lens | {"distortion_order": order[:5]}))
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            import_recording(source, self.root / "bad_lens", lens=path)
 
     def test_frames_skipped_by_the_video_file_shift_the_matching(self):
         # The file reports one frame more than decodes (an MP4 edit list that

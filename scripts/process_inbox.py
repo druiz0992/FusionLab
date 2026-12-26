@@ -58,11 +58,17 @@ MAX_UNZIPPED_BYTES = 20 * 1024**3
 STEP_TIMEOUT_S = 3 * 3600
 LOG_TAIL_LINES = 40
 # VO settings run on every recording: folder name → visual-odometry options.
+# `{capture}` stands for the imported capture's folder.
 VARIANTS: dict[str, list[str]] = {
     "baseline": [],
     "refinement": ["--landmark-policy", "refinement"],
     # Works best on every camera frame (docs/3_experiment_results.md).
     "first-view-full-rate": ["--landmark-policy", "first-view", "--stride", "1"],
+    # The same, with each turn guided by the phone's gyro.
+    "first-view-gyro": [
+        *("--landmark-policy", "first-view", "--stride", "1"),
+        *("--gyro", "{capture}"),
+    ],
 }
 DROPBOX_CLI = Path.home() / ".local/bin/dropbox.py"
 
@@ -244,7 +250,7 @@ def _pipeline(source: Path, session: Path, log: Path) -> None:
             run / "vo",
             "--seed",
             0,
-            *options,
+            *(option.replace("{capture}", str(capture)) for option in options),
         )
         _run_step(
             log,

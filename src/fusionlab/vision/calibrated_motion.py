@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fusionlab.vision.rays import SUPPORTED_DISTORTION_ORDER
+from fusionlab.recordings.distortion import check_distortion
 from fusionlab.vision.tracks import TrackFrame, read_track_frame_pair
 
 if TYPE_CHECKING:
@@ -331,8 +331,7 @@ def _tracking_camera_matrix(row: TrackFrame, calibration: dict[str, Any]) -> Arr
 
     if tuple(calibration["image_size"]) != row.original_size:
         raise ValueError("Calibration image dimensions do not match original capture")
-    if calibration.get("distortion_order") != SUPPORTED_DISTORTION_ORDER:
-        raise ValueError("Unsupported calibration distortion model")
+    check_distortion(calibration)
     camera = np.asarray(calibration["camera_matrix"], dtype=float)
     sx, sy = row.pixel_scale_xy
     expected = np.asarray(row.tracking_size) / np.asarray(row.original_size)

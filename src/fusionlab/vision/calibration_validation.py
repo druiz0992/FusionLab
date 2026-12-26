@@ -22,11 +22,10 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from fusionlab.recordings.distortion import check_distortion
+
 if TYPE_CHECKING:
     import numpy as np
-
-# Only the five-coefficient OpenCV radial-tangential model is supported.
-SUPPORTED_DISTORTION_ORDER = ["k1", "k2", "p1", "p2", "k3"]
 
 # Every fifth corner (indices 4, 9, ...) is held out of the board pose fit.
 HELDOUT_EVERY_NTH_CORNER = 5
@@ -43,7 +42,7 @@ class FixedCalibration:
     """The parts of a `calibration.json` needed to score it; never modified."""
 
     camera_matrix: list[list[float]]  # K in original image pixels
-    distortion_coefficients: list[float]  # k1, k2, p1, p2, k3
+    distortion_coefficients: list[float]  # in the file's distortion_order
     inner_corners: tuple[int, int]  # (columns, rows) of inner corners
     measured_square_mm: float  # user-measured printed square size
     image_size: tuple[int, int]  # (width, height) in pixels
@@ -51,8 +50,7 @@ class FixedCalibration:
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> FixedCalibration:
         """Build from a parsed calibration file, rejecting unsupported models."""
-        if data["distortion_order"] != SUPPORTED_DISTORTION_ORDER:
-            raise ValueError("Unsupported model")
+        check_distortion(data)
         columns, rows = data["inner_corners"]
         width, height = data["image_size"]
         return cls(

@@ -45,6 +45,27 @@ class TrackRayTests(unittest.TestCase):
                 TrackFrame.from_json(inconsistent), calibration_json()
             )
 
+    def test_rational_distortion_is_removed(self):
+        import cv2
+
+        order = ["k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6"]
+        lens = [0.2, -0.1, 0.001, 0.0, 0.05, 0.1, -0.05, 0.02]
+        ray = self.np.array([0.4, -0.3, 1.0])
+        camera = self.np.array(calibration_json()["camera_matrix"])
+        zero = self.np.zeros(3)
+        pixel, _ = cv2.projectPoints(ray[None], zero, zero, camera, self.np.array(lens))
+        calibration = calibration_json() | {
+            "distortion_order": order,
+            "distortion_coefficients": lens,
+        }
+        row = track_row(0, [{"id": 1, "xy": pixel.ravel().tolist()}])
+        rays, _ = track_rays(TrackFrame.from_json(row), calibration)
+        self.np.testing.assert_allclose(rays[1], ray[:2], atol=1e-5)
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            track_rays(
+                TrackFrame.from_json(row), calibration | {"distortion_order": order[:5]}
+            )
+
     def test_empty_frame_has_no_rays(self):
         rays, _ = track_rays(TrackFrame.from_json(track_row(0)), calibration_json())
         self.assertEqual(rays, {})

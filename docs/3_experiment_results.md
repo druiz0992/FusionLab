@@ -215,6 +215,99 @@ reference, not ground truth. `--seed` did not change any result in these runs
 (poses were identical for seeds 0–2), so repeating seeds does not measure
 variation; shifting the start frame does.
 
+## Guiding turns with the gyro
+
+Tested 2026-12-25 on the three Stray Scanner walks. `--gyro` holds PnP's rotation
+close to what the phone's gyro measured
+([how it works](5_camera_and_visual_odometry.md#optional-guiding-turns-with-the-gyro)).
+All rows use `first-view`. Five shifted starts per setting; medians, with the
+lowest and highest losses in brackets. Rotation and position errors are over 1 s
+against ARKit: the median, the 90th percentile and, for rotation, the largest.
+
+| Walk | Stride | Gyro | Losses | Longest segment | Rotation error (°) | Position error (cm) |
+| --- | ---: | --- | ---: | ---: | --- | --- |
+| Stray 1 | 1 | no | 0 (0–0) | 20.8 s | 0.31 / 0.88 / 3.1 | 4.4 / 11.9 |
+| | | **yes** | 0 (0–0) | 20.8 s | **0.18 / 0.48 / 0.8** | 3.9 / 12.6 |
+| Stray 2 | 1 | no | 1 (1–1) | 12.7 s | 1.24 / 4.15 / 35.7 | 9.6 / 19.7 |
+| | | **yes** | 1 (1–1) | 13.8 s | **0.29 / 0.64 / 1.2** | **2.1 / 6.4** |
+| Stray 3 | 1 | no | 21 (21–21) | 9.3 s | 2.16 / 19.18 / 37.7 | 14.1 / 77.6 |
+| | | **yes** | 19 (19–19) | 16.9 s | **0.45 / 0.79 / 2.1** | **7.0 / 23.3** |
+| Stray 1 | 5 | no | 2 (2–3) | 10.9 s | 0.43 / 2.97 / 6.5 | 2.6 / 10.0 |
+| | | **yes** | 1 (1–2) | 11.0 s | **0.22 / 0.52 / 0.9** | **1.7 / 3.8** |
+| Stray 2 | 5 | no | 5 (4–6) | 6.8 s | 1.19 / 4.16 / 14.2 | 4.9 / 13.9 |
+| | | **yes** | 2 (2–3) | 11.0 s | **0.26 / 0.70 / 1.1** | **1.8 / 5.2** |
+| Stray 3 | 5 | no | 18 (17–19) | 7.0 s | 1.78 / 7.49 / 14.9 | 9.1 / 36.3 |
+| | | **yes** | 15 (13–20) | 7.9 s | **0.44 / 0.90 / 2.1** | **5.1 / 20.1** |
+
+- **Fast turns are no longer the largest error.** The worst rotation error over
+  1 s fell from 35.7° to 1.2° on Stray 2 and from 37.7° to 2.1° on Stray 3.
+- **Position improved too,** in every case except Stray 1 at full rate, where it
+  is unchanged. The gyro does not measure position, so this is the more
+  independent sign that the poses are better.
+- **It barely changes the number of losses on the hard walk** (21 to 19 at full
+  rate). Most happen because too few landmarks are visible, which a gyro cannot
+  fix.
+- **It needs a good map.** With baseline landmarks the gyro reduced the errors
+  but increased losses at full rate on Stray 2 (20 to 24) and Stray 3 (59 to 82).
+
+How to read the scores: ARKit uses the same phone's gyro, so agreeing better in
+rotation is partly expected and is not independent proof. Intervals where ARKit
+and the gyro differ by more than 2° over 1 s were left out for every setting
+(only Stray 3, about one in six); ARKit had jumped there. Position is scored at
+each segment's own scale, taken from ARKit. Only intervals inside one segment
+count, so settings are scored on slightly different intervals.
+
+**Tried in a prototype and not built:** starting each segment with the gyro's
+rotation gave no consistent gain on top of this, and predicting where features
+move from the gyro did not change how many survived (79.5 % without, 79.0 % with
+per frame on Stray 3). A looser weight (σ of 0.1° or 0.3° per frame) gave larger
+errors than 0.01–0.03°.
+
+**Retained as the best candidate; not a default.** The weight was chosen on these
+three walks, so it needs unseen ones. Runs, inputs and the comparison script:
+`analysis/runs/gyro_2026-12-25/` in each walk.
+
+## Correcting the phone's lens distortion
+
+Tested 2026-12-26 on the three Stray Scanner walks: zero distortion (what the
+importer assumed) → the measured lens
+([how it was measured](5_camera_and_visual_odometry.md#stray-scanner-lens)).
+Same `first-view` runs, shifted starts and scoring as in the gyro section above.
+Medians, with the lowest and highest losses in brackets; errors are over 1 s
+against ARKit.
+
+| Walk | Stride | Gyro | Losses | Rotation median (°) | Position median (cm) | Position 90th percentile (cm) |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| Stray 1 | 1 | no | 0 (0–0) → 1 (1–1) | 0.31 → 0.35 | 4.4 → 3.0 | 11.9 → 8.1 |
+| Stray 1 | 1 | yes | 0 (0–0) → 0 (0–0) | 0.18 → 0.18 | 3.9 → 1.5 | 12.6 → 5.8 |
+| Stray 2 | 1 | no | 1 (1–1) → 1 (1–2) | 1.24 → 1.00 | 9.6 → 5.3 | 19.7 → 18.0 |
+| Stray 2 | 1 | yes | 1 (1–1) → 1 (1–1) | 0.29 → 0.28 | 2.1 → 1.6 | 6.4 → 6.5 |
+| Stray 3 | 1 | no | 21 (21–21) → 25 (25–25) | 2.16 → 1.49 | 14.1 → 8.4 | 77.6 → 74.8 |
+| Stray 3 | 1 | yes | 19 (19–19) → 24 (24–24) | 0.45 → 0.47 | 7.0 → 3.8 | 23.3 → 19.2 |
+| Stray 1 | 5 | no | 2 (2–3) → 1 (1–2) | 0.43 → 0.33 | 2.6 → 2.4 | 10.0 → 5.5 |
+| Stray 1 | 5 | yes | 1 (1–2) → 1 (1–2) | 0.22 → 0.18 | 1.7 → 1.2 | 3.8 → 2.9 |
+| Stray 2 | 5 | no | 5 (4–6) → 5 (3–6) | 1.19 → 0.87 | 4.9 → 4.2 | 13.9 → 13.7 |
+| Stray 2 | 5 | yes | 2 (2–3) → 2 (1–3) | 0.26 → 0.24 | 1.8 → 1.5 | 5.2 → 4.3 |
+| Stray 3 | 5 | no | 18 (17–19) → 19 (16–21) | 1.78 → 1.50 | 9.1 → 8.8 | 36.3 → 41.1 |
+| Stray 3 | 5 | yes | 15 (13–20) → 17 (15–17) | 0.44 → 0.45 | 5.1 → 3.0 | 20.1 → 12.2 |
+
+- **Position improved in all twelve comparisons** at the median, most at full
+  rate, where it fell by 24–61 %. The 90th percentile improved in ten.
+- **Losses rose on the hard walk:** 19 to 24 with the gyro at full rate, 21 to 25
+  without. Elsewhere they changed by at most one. The cause has not been
+  investigated.
+- Rotation with the gyro is unchanged, as expected: the gyro sets it.
+
+An earlier fit without board points near the image corners was sometimes worse
+than no correction, so a lens file must cover the corners. A hand-made guess that
+kept the shift flat outside the measured area scored slightly better than the
+measured lens on some walks at stride 5; three walks cannot separate such small
+differences.
+
+**Retained as an explicit option (`import-stray --lens`); not a default.** Runs:
+`analysis/runs/lens_measured_2026-12-26/` in each walk; scripts and scores:
+`data/sessions/rgb_calibration/stray_lens_2026-12-26/`.
+
 ## Simulated drone flight (quadlab)
 
 First run on simulated data with exact ground truth, 2026-12-25. quadlab (the

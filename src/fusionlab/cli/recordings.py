@@ -47,6 +47,12 @@ def register(commands: Commands) -> None:
         help="Camera axes of the recorded poses (opencv: x right, y down, "
         "z forward, as Stray writes them; arkit: x right, y up, z back)",
     )
+    stray.add_argument(
+        "--lens",
+        type=Path,
+        metavar="FILE",
+        help="Measured lens distortion of this phone (JSON); default: none",
+    )
     stray.set_defaults(handler=run_import_stray)
 
 
@@ -83,5 +89,7 @@ def run_import_stray(args: argparse.Namespace) -> None:
     its metadata."""
     from fusionlab.recordings.stray import import_recording
 
-    metadata = import_recording(args.source, args.output_dir, pose_axes=args.pose_axes)
+    metadata = import_recording(
+        args.source, args.output_dir, pose_axes=args.pose_axes, lens=args.lens
+    )
     print(json.dumps(metadata, indent=2))

@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from fusionlab.recordings.distortion import check_distortion
 from fusionlab.vision.tracks import TrackFrame
 
 if TYPE_CHECKING:
     from fusionlab._typing import Array, Rays
-
-SUPPORTED_DISTORTION_ORDER = ["k1", "k2", "p1", "p2", "k3"]
 
 
 def tracking_camera_matrix(row: TrackFrame, calibration: dict[str, Any]) -> Array:
@@ -24,8 +23,7 @@ def tracking_camera_matrix(row: TrackFrame, calibration: dict[str, Any]) -> Arra
 
     if row.original_size != tuple(calibration["image_size"]):
         raise ValueError("Calibration and original image dimensions differ")
-    if calibration.get("distortion_order") != SUPPORTED_DISTORTION_ORDER:
-        raise ValueError("Unsupported distortion model")
+    check_distortion(calibration)
     scale = np.asarray(row.tracking_size) / np.asarray(row.original_size)
     if not np.allclose(scale, row.pixel_scale_xy):
         raise ValueError("Inconsistent tracking pixel scale")

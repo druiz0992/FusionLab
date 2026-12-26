@@ -3,7 +3,8 @@
 Pipeline per frame: undistort track pixels to rays; bootstrap a segment from
 two views (essential matrix, then triangulation) or estimate the pose by PnP
 against the segment's landmark map; extend the map by triangulating against a
-reference keyframe; optionally run a bounded local bundle adjustment. Policy
+reference keyframe; optionally run a bounded local bundle adjustment. With a
+rotation source (a gyro), PnP is held close to the measured turn. Policy
 objects (see policies.py) decide the experimental variants.
 
 Frames and units: poses are 3×4 world-to-camera matrices [R | t] with
@@ -42,6 +43,12 @@ from fusionlab.vision.odometry.policies import (
     LANDMARK_POLICIES,
     POSE_ACCEPTANCE,
     lookup,
+)
+from fusionlab.vision.odometry.rotation_prior import (
+    RotationPrior,
+    RotationSource,
+    predict_rotation,
+    solve_pnp_with_rotation_prior,
 )
 from fusionlab.vision.odometry.triangulation import (
     TriangulationCounts,
@@ -156,6 +163,7 @@ class MonocularOdometry:
         keyframe_policy: str = "baseline",
         landmark_policy: str = "baseline",
         bundle_adjustment: bool = False,
+        rotation_source: RotationSource | None = None,
     ) -> None:
         # Policies are chosen by name; see policies.py for what each one does.
         self.pose_acceptance = lookup(
@@ -168,6 +176,8 @@ class MonocularOdometry:
             LANDMARK_POLICIES, landmark_policy, "landmark policy"
         )
         self.bundle_adjustment = bundle_adjustment
+        # Optional measured camera turns (a gyro); None means images only.
+        self.rotation_source = rotation_source
         # OpenCV and NumPy are imported where used, keeping them optional at
         # package import; fail here, at construction, if they are missing.
         import cv2  # noqa: F401
@@ -178,6 +188,7 @@ class MonocularOdometry:
         self.anchor: _Anchor | None = None
         self.reference: _Keyframe | None = None
         self.pose: Array | None = None
+        self.pose_time_ns = 0  # source time of `pose`
         self.segment = 0
         # Segment map and BA window, cleared by `_clear_map`.
         self.map = LandmarkMap(self.landmark_policy)
@@ -460,9 +471,13 @@ class MonocularOdometry:
         record["pnp_candidates"] = len(shared)
         objects = np.array([self.map.mapped[key] for key in shared]).reshape(-1, 3)
         rays = np.array([points[key] for key in shared]).reshape(-1, 2)
+        prior = self._rotation_prior(row, record)
         pnp = None
         if len(shared) >= MIN_MAP_CORRESPONDENCES:
-            pnp = solve_pnp_ransac(objects, rays, focal)
+            if prior is None:
+                pnp = solve_pnp_ransac(objects, rays, focal)
+            else:
+                pnp = solve_pnp_with_rotation_prior(objects, rays, focal, prior)
         self.last_pnp_snapshot = PnpSnapshot(
             shared,
             objects,
@@ -471,10 +486,15 @@ class MonocularOdometry:
             pnp.world_to_camera() if pnp is not None else None,
         )
         self._record_pnp_support(pnp, shared, focal, record)
-        if self.pose_acceptance.refine_before_gates and pnp is not None:
+        unrefined = pnp is not None and not pnp.refined
+        if self.pose_acceptance.refine_before_gates and pnp is not None and unrefined:
             pnp = self._refine_before_acceptance(pnp, shared, focal, record)
         if pnp is None or not self._passes_support_gates(pnp, shared):
-            if pnp is not None and not self.pose_acceptance.refine_before_gates:
+            if (
+                pnp is not None
+                and unrefined
+                and not self.pose_acceptance.refine_before_gates
+            ):
                 self._record_counterfactual_refinement(pnp, shared, focal, record)
             self._lose_tracking(
                 row, points, self._failure_category(pnp, shared), record
@@ -483,6 +503,22 @@ class MonocularOdometry:
         self._accept_pose(pnp, focal, record)
         self._extend_map(points, focal, record)
         return True
+
+    def _rotation_prior(
+        self, row: TrackFrame, record: dict[str, Any]
+    ) -> RotationPrior | None:
+        """This frame's rotation predicted from the last pose and the measured
+        turn since; None without a source or where it has no data."""
+        if self.rotation_source is None:
+            return None
+        prior = predict_rotation(
+            self.rotation_source,
+            self._tracked_pose,
+            self.pose_time_ns,
+            row.source_time_ns,
+        )
+        record["rotation_prior"] = "used" if prior is not None else "unavailable"
+        return prior
 
     def _record_pnp_support(
         self,
@@ -605,7 +641,7 @@ class MonocularOdometry:
         """Set the pose (baseline: refine on inliers first) and audit its fit."""
         import numpy as np
 
-        if not self.pose_acceptance.refine_before_gates:
+        if not self.pose_acceptance.refine_before_gates and not pnp.refined:
             ok, rotation, translation = refine_on_inliers(
                 pnp.objects, pnp.rays, pnp.rotation, pnp.translation, pnp.inliers
             )
@@ -687,6 +723,7 @@ class MonocularOdometry:
         if self.bundle_adjustment:
             record["bundle_adjustment"] = self._adjust_bundle(points, focal)
         pose = self._tracked_pose
+        self.pose_time_ns = record["source_time_ns"]
         record.update(
             status="tracking",
             segment=self.segment,

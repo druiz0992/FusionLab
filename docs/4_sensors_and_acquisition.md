@@ -30,8 +30,11 @@ Approximate edge agreement after resizing is not calibrated registration.
 
 The selected RGB fit remains provisional and `needs_review` (see
 [camera calibration](5_camera_and_visual_odometry.md#camera-calibration)).
-Camera–IMU extrinsics/timing and RGB–depth geometry are not established.
-IMU, depth and GPS currently supply no constraints to the camera-only VO estimator.
+Camera–IMU extrinsics/timing and RGB–depth geometry are not established for
+SensorStream captures. Depth and GPS supply no constraints to VO. The gyro does
+only with `visual-odometry --gyro`, so far tested on Stray Scanner recordings,
+whose importer supplies the camera-from-IMU rotation. Stray Scanner's IMU runs at
+about 100 Hz and its acceleration still includes gravity, unlike SensorStream's.
 
 The original characterization captures are under `data/archive/sensor_validation/`;
 use [data/catalog.json](../data/catalog.json) to map historical capture paths to

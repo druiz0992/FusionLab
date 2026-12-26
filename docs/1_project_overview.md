@@ -56,6 +56,7 @@ All the docs use these words in this sense. Numbers are FusionLab's defaults.
 | Map | The landmarks of the current segment. *Mapped* landmarks are used to find the pose; *pending* ones wait for a third view to confirm them (validation policies only). |
 | PnP | Perspective-n-Point: finding the camera pose from mapped landmarks and where they appear in the image. RANSAC tries many small subsets and keeps the pose most points agree with. |
 | Reprojection error | How far (in pixels) a landmark appears from where the pose says it should be. |
+| Gyro, rotation prior | The gyro measures how fast the phone turns. Added up between two frames, it predicts the camera's new direction. With `--gyro`, PnP pays a cost for leaving that prediction (the prior). |
 | Inlier, support | A landmark whose reprojection error is at most 3 px. |
 | Support gates | The pose is accepted only with at least 20 inliers that are also at least half of the visible mapped landmarks. |
 | Bundle adjustment (BA) | Moving recent poses and their landmarks together so every observation fits better. FusionLab only does it locally, over the last five frames. |
@@ -120,11 +121,14 @@ src/fusionlab/
     recordings.py, inertial.py, vision.py, visualization.py, evaluation.py
   recordings/
     replay.py                          recorded IMU reading and timed replay
+    distortion.py                      Supported lens-distortion models
     euroc.py                           EuRoC cam0/calibration/ground-truth import
+    stray.py                           Stray Scanner video/IMU/ARKit-reference import
   inertial/
     measurements.py                    explicit IMU interpretation/conversion
     orientation.py                     gyro orientation baseline
     dead_reckoning.py                  exploratory position integration
+    gyro_rotation.py                   how far the camera turned between two times (--gyro)
   vision/
     calibration.py                     checkerboard target and intrinsic fitting
     calibration_validation.py          scoring fixed intrinsics on a separate capture
@@ -141,6 +145,7 @@ src/fusionlab/
       frame_result.py                  typed poses.jsonl records (FrameResult, TrackingStatus)
       policies.py                      named pose-acceptance, keyframe and landmark variants
       pnp.py                           PnP RANSAC, refinement and positive-depth support
+      rotation_prior.py                PnP held close to a measured turn (--gyro)
       triangulation.py                 two-view ray triangulation and candidate quality
       landmark_refinement.py           landmark-only optimization
       local_bundle_adjustment.py       joint local pose/landmark optimization

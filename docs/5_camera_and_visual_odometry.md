@@ -81,6 +81,47 @@ preliminary check on two earlier captures (median view held-out-corner RMS
 0.132/0.240 px), but a fresh printed-target validation remains pending. See the
 [review and loss-window images](../data/sessions/walking/20261017T183215.982977Z-45b7f9c2/analysis/comparisons/calibration_review/README.md).
 
+### Stray Scanner lens
+
+A real lens bends the image a little: a point lands a few pixels away from where
+a perfect pinhole camera would put it, and the shift changes with distance from
+the picture's centre. VO turns pixels into directions, so an uncorrected shift
+makes every direction slightly wrong.
+
+Stray Scanner records the focal length ARKit reports for each frame, but no lens
+distortion. It was measured on 2026-12-26 with three recordings of a printed
+checkerboard (22 mm squares) and saved in
+[iphone17pro_stray_lens.json](../data/calibrations/iphone17pro_stray_lens.json).
+`import-stray --lens FILE` copies it into the capture's `calibration.json`;
+without the option distortion stays zero.
+
+- **Only distortion is measured.** The focal length changes with focus, and the
+  board is much closer than a walk's scenery, so each frame keeps ARKit's focal
+  length and centre.
+- **Partly visible boards reach the corners.** The normal detector needs the
+  whole board. In other frames, ARKit's pose predicts where each board corner
+  should be, and the image is then used to measure it exactly. The two methods
+  agreed to 0.1 px (median).
+- **The model is OpenCV's rational one** (eight coefficients). RMS error on the
+  corner recording, in pixels, by distance from the centre (1 = one focal length;
+  the image corners are at 0.9):
+
+| Lens | 0–0.3 | 0.5–0.6 | 0.7–0.8 | 0.8–0.95 |
+| --- | ---: | ---: | ---: | ---: |
+| None | 0.98 | 1.02 | 1.48 | 2.08 |
+| Five coefficients, first two recordings only | 0.39 | 1.23 | 4.58 | 9.63 |
+| Five coefficients, held-out time blocks | 0.39 | 0.61–0.72 | 1.14–1.46 | 4.58–5.24 |
+| **Rational, held-out time blocks** | 0.32–0.35 | 0.35–0.41 | 0.40–0.52 | 0.83–1.13 |
+
+The second row is a warning: a fit without points near the corners can be worse
+there than no correction. The measured shift is about 10 px at mid-image and close
+to zero at the corners.
+
+**Limits:** one phone and one video mode (1920 × 1440); no board points near the
+top-left corner, where the fit relies on the lens being symmetric; the held-out
+blocks come from the same recording. The board pose is fitted to the same corners
+it is scored on, so these errors are slightly optimistic.
+
 ## Feature tracking
 
 Feature tracking follows recognizable image points through consecutive frames.
@@ -213,6 +254,56 @@ that evidence.
 `two-view` (uncalibrated pair geometry) and `camera-motion` (calibrated pair
 rotation and translation direction) are standalone two-frame diagnostics that
 share the same tracks.
+
+### Optional: guiding turns with the gyro
+
+By default VO uses images only. `--gyro CAPTURE` also uses that capture's gyro,
+for rotation only.
+
+**Why it helps.** Suppose you turn right by 2°. Everything in the image slides
+left. If you step right instead, everything also slides left, nearby things more
+than distant ones. When landmarks are few or their distances are poor, PnP can
+hardly tell the two apart, and may report a wrong turn that still fits the points
+within 3 px. The gyro measures the turn directly, so only the movement is left
+to find.
+
+**What happens in each frame** (step 2 above):
+
+1. **Predict.** Add up the gyro readings since the last frame. If the camera
+   pointed at 30° and the gyro says it turned 1.2°, the prediction is 31.2°.
+2. **Find the position.** With the rotation fixed at the prediction, find the
+   translation most landmarks agree with (RANSAC on two landmarks at a time).
+3. **Refine both.** Adjust rotation and translation to fit the landmarks better,
+   but add a cost for leaving the prediction:
+   `Σ (pixel error)² + (angle from prediction / σ)²`. Pixel errors above 1 px
+   count less (Huber loss).
+4. **Check.** The same support gates decide whether the pose is accepted.
+
+**How much the gyro is trusted.** σ is 0.1° after one second and grows with the
+square root of time, so about 0.013° between frames at 60 FPS. That is tight, but
+each prediction starts from the last *refined* pose, so the images can still
+correct slow gyro drift, a little every frame.
+
+**What it cannot do**
+
+- It does not measure movement, so scale stays arbitrary and position still
+  depends on the images.
+- It does not prevent losses when too few landmarks are visible: the support
+  gates are unchanged, and after a loss a new segment starts as before.
+- Starting a segment and bundle adjustment do not use it.
+- Where the gyro has no data (or a gap over 50 ms), the frame uses plain PnP;
+  `poses.jsonl` says `"rotation_prior": "used"` or `"unavailable"`.
+
+**What it assumes:** camera and gyro share one clock, gyro bias is small, and the
+rotation between phone and camera axes is known. That rotation comes from
+`camera_from_imu.json` in the capture (written by `import-stray`) or
+`--camera-from-imu FILE`; without one the command refuses to run. SensorStream
+captures do not have it, because it has not been measured for them.
+
+In the code, the estimator only knows a `RotationSource`: anything that answers
+"how did the camera turn between these two times?" (`rotation_prior.py`).
+`GyroRotation` (`fusionlab/inertial/gyro_rotation.py`) is the one implementation.
+Results: [guiding turns with the gyro](3_experiment_results.md#guiding-turns-with-the-gyro).
 
 ### Optional local bundle adjustment
 

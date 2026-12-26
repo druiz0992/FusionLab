@@ -52,6 +52,9 @@ class PnpCandidate:
     rotation: Array  # (3, 1) Rodrigues world-to-camera rotation
     translation: Array  # (3, 1) world-to-camera translation
     inliers: Array  # (K, 1) indices into objects/rays; may be empty
+    # True when the solver already refined the pose and recounted its support,
+    # so it must not be refined again without the solver's extra constraints.
+    refined: bool = False
 
     def world_to_camera(self) -> Array:
         """The 3×4 matrix [R | t]."""

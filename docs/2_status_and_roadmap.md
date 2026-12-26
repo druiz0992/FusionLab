@@ -8,8 +8,9 @@ words are explained in [words used in these docs](1_project_overview.md#words-us
 **In short:** FusionLab can record the phone's sensors, calibrate its camera, follow
 image features, and estimate the camera's motion from images alone. But the motion
 estimate keeps breaking: on an 85 s walk it restarts about 30 times, each piece has
-its own unknown scale, and there is no complete or metric trajectory yet. The IMU,
-depth and GPS are recorded but not yet used to help.
+its own unknown scale, and there is no complete or metric trajectory yet. The gyro
+can optionally guide VO's turns; acceleration, depth and GPS are recorded but not
+yet used to help.
 
 ## What works
 
@@ -35,8 +36,9 @@ On the original walking capture, the selected local-BA run has **29 tracking los
 10.83 s. All scales are arbitrary and independent per segment. There is no valid
 whole-walk trajectory, metric accuracy result or ground-truth-aligned evaluation.
 
-VO uses RGB only. IMU, depth and GPS do not contribute motion constraints.
-Independent IMU experiments and gyro diagnostic plots do not constitute fusion.
+VO uses RGB only unless `--gyro` is given, which adds rotation from the gyro.
+Acceleration, depth and GPS do not contribute motion constraints. Independent IMU
+experiments and gyro diagnostic plots do not constitute fusion.
 
 ## Limitation register
 
@@ -49,7 +51,7 @@ Independent IMU experiments and gyro diagnostic plots do not constitute fusion.
 | L5 | Camera calibration and sensor timing are uncertain | Checkerboard fit; depth units measured by experiment; gyro angle checks | Validate the calibration on a new capture; measure camera-to-IMU rotation and time offset; align RGB and depth |
 | L6 | No real-world scale, and pieces can't be joined | Each piece is labelled and kept separate | Use depth for scale, or properly started visual-inertial odometry; relocalization and loop closure later |
 | L7 | Unknown how well it works on other data | Synthetic tests; one main development walk; one simulated quadlab flight | Benchmarks and new real recordings; never tune to one route |
-| L8 | The phone's acceleration has gravity already removed, but IMU preintegration (Forster) needs raw specific force | Identified | Get raw specific force before preintegrating phone data |
+| L8 | The phone's acceleration has gravity already removed, but IMU preintegration (Forster) needs raw specific force | Identified; Stray Scanner recordings do keep gravity | Get raw specific force before preintegrating phone data |
 
 ## Defaults and recommended inspected run
 
@@ -162,8 +164,15 @@ experiment results.
    It also lost tracking least on one unseen, hard walk (2026-12-25), so it is the
    recommended experimental setting at stride one. Before making it a default,
    test it on a normally lit unseen walk (`scripts/process_inbox.py` scores every
-   new one). The largest remaining error is fast turns, where the gyro is far
-   better than VO. Candidates after that:
+   new one). Fast turns were the largest remaining error; guiding them with the
+   gyro (`--gyro`, 2026-12-25) removed most of it on the three Stray walks
+   ([results](3_experiment_results.md#guiding-turns-with-the-gyro)) and needs the
+   same unseen-walk test. Correcting the phone's measured lens distortion
+   (`import-stray --lens`, 2026-12-26) reduced position errors on all three but
+   added losses on the hard one
+   ([results](3_experiment_results.md#correcting-the-phones-lens-distortion));
+   finding out why comes before making it a default. What remains is losses where too few landmarks are
+   visible, and segments that stay unconnected afterwards. Candidates after that:
    bootstrap hysteresis for single-frame
    segments in hard windows, and culling/re-refining drifting older landmarks.
    `parallax` keyframes stay a candidate until EuRoC shows accuracy.

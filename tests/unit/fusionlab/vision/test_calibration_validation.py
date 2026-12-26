@@ -97,7 +97,7 @@ class CalibrationValidationUnitTests(unittest.TestCase):
             score_corners(corners, self.calibration())
 
     def test_rejects_unsupported_distortion_model(self):
-        with self.assertRaisesRegex(ValueError, "Unsupported model"):
+        with self.assertRaisesRegex(ValueError, "Unsupported distortion model"):
             self.calibration(distortion_order=["k1", "k2", "k3", "k4"])
 
     def test_board_points_use_measured_square_in_metres(self):

@@ -418,6 +418,73 @@ class MotionDiagnosticTests(unittest.TestCase):
             self.assertEqual(summary["gyro_intervals"], 0)
             self.assertTrue((root / "report/index.html").exists())
 
+    def test_gyro_guided_run_is_saved_and_replayed_by_diagnose_vo(self):
+        require("scipy")
+        from fusionlab.cli import main
+        from fusionlab.evaluation.vo_motion_diagnostics import diagnose_run
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            capture = root / "capture"
+            capture.mkdir()
+            (root / "calibration.json").write_text(json.dumps(calibration_json()))
+            rows = translating_camera_rows(6)
+            (root / "tracks.jsonl").write_text(
+                "".join(json.dumps(r) + "\n" for r in rows)
+            )
+            # The camera does not turn; the gyro stops after 0.3 s.
+            events = [
+                {
+                    "type": "ImuSample",
+                    "session_id": "x",
+                    "stream_id": "imu",
+                    "source_time_ns": k * 10_000_000,
+                    "received_monotonic_ns": k * 10_000_000,
+                    "angular_velocity": [0.0, 0.0, 0.0],
+                }
+                for k in range(31)
+            ]
+            events += [
+                {
+                    "type": "CameraSample",
+                    "session_id": "x",
+                    "stream_id": "s",
+                    "source_time_ns": r["source_time_ns"],
+                    "received_monotonic_ns": r["received_monotonic_ns"],
+                }
+                for r in rows
+            ]
+            (capture / "events.jsonl").write_text(
+                "".join(json.dumps(e) + "\n" for e in events)
+            )
+            command = ["fusionlab", "visual-odometry", "--stride", "1"]
+            command += ["--tracks", str(root / "tracks.jsonl")]
+            command += ["--calibration", str(root / "calibration.json")]
+            command += ["--output-dir", str(root / "run"), "--gyro", str(capture)]
+            # Refused without the camera-from-IMU rotation, before any output.
+            with patch("sys.argv", command), patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    main()
+            self.assertFalse((root / "run").exists())
+            (capture / "camera_from_imu.json").write_text(
+                json.dumps([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+            )
+            with patch("sys.argv", command), patch("sys.stdout"):
+                main()
+            summary = json.loads((root / "run/summary.json").read_text())
+            self.assertEqual(summary["gyro_capture"], str(capture.resolve()))
+            poses = [
+                json.loads(line)
+                for line in (root / "run/poses.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual(
+                [p.get("rotation_prior") for p in poses],
+                [None, None, "used", "used", "unavailable", "unavailable"],
+            )
+            with patch("fusionlab.evaluation.vo_motion_diagnostics.write_findings"):
+                report = diagnose_run(root / "run", capture, root / "report")
+            self.assertTrue(report["reproduced_saved_run"])
+
 
 class DiagnoseMapIntegrationTests(unittest.TestCase):
     """Run VO on a synthetic scene, then `fusionlab diagnose-map` on the saved run."""

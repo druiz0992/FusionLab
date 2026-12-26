@@ -17,8 +17,8 @@ This importer writes a FusionLab capture with:
 - `calibration.json`: the median of the per-frame intrinsics, at the video's
   resolution. ARKit intrinsics may describe a larger image of the same shape;
   when the principal point says so consistently on both axes they are scaled
-  down, and the scale is recorded. Distortion is set to zero: ARKit's lens
-  distortion table is not a Brown–Conrady model;
+  down, and the scale is recorded. Distortion is zero unless a measured lens
+  file is given: the recordings hold no usable lens data;
 - `groundtruth.json`: the ARKit poses as a reference trajectory. ARKit is not
   ground truth (it is Apple's own visual-inertial tracking), but it is a strong
   reference for real walks. Each pose is camera-to-world. Stray's
@@ -29,7 +29,17 @@ This importer writes a FusionLab capture with:
   backward). So `pose_axes="opencv"` (identity `body_from_camera`) is the
   default; `pose_axes="arkit"` applies the flip diag(1, −1, −1).
 
-IMU and depth are not imported yet. Times are integer nanoseconds from the
+- `ImuSample` events (when `imu.csv` exists), in time order with the images:
+  gyro in rad/s and acceleration in g, both in the phone's own axes. Unlike
+  SensorStream's, this acceleration still includes gravity. The app pairs each
+  accelerometer time with the latest gyro reading, so gyro times are only good
+  to about one sample (10 ms), and it sometimes repeats or reorders a time;
+  those rows are dropped and counted;
+- `camera_from_imu.json`: the fixed rotation from phone axes (x right, y top, z
+  out of the screen) to the rear camera's. The axis swap agreed with ARKit on
+  three recordings (iPhone 17 Pro, Dec 2026) to about 1°.
+
+Depth is not imported yet. Times are integer nanoseconds from the
 odometry timestamps (seconds); receive times are synthetic (time since the
 first frame). Every input is checked before the output is created, and the
 capture is built in `<output>.partial` and renamed when complete.
@@ -42,6 +52,7 @@ import json
 import shutil
 from dataclasses import dataclass
 from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -49,11 +60,20 @@ if TYPE_CHECKING:
     from fusionlab._typing import Array
 
 CAMERA_STREAM_ID = "stray/rgb"
+IMU_STREAM_ID = "stray/imu"
+SESSION_ID = "stray"
+IMU_SEMANTICS = "acceleration in g including gravity; gyro in rad/s; phone axes"
 SOURCE_URL = "https://github.com/strayrobots/scanner"
 RECEIVE_TIMING = "Synthetic relative source times; not laptop reception"
 POSE_AXES = ("arkit", "opencv")
 ODOMETRY_COLUMNS = ("timestamp", "frame", "x", "y", "z", "qx", "qy", "qz", "qw")
 INTRINSIC_COLUMNS = ("fx", "fy", "cx", "cy")
+# The app names the gyro columns alpha_*, but they are angular velocities.
+ACCELERATION_COLUMNS = ("a_x", "a_y", "a_z")
+GYRO_COLUMNS = ("alpha_x", "alpha_y", "alpha_z")
+# Rows are camera axes (x right, y down, z forward) in phone axes, for the rear
+# camera's unrotated (landscape) image.
+CAMERA_FROM_IMU = ((0.0, -1.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 0.0, -1.0))
 # The principal point must lie within this fraction of the image size from the
 # centre; a consistent ratio beyond it means intrinsics for a larger image.
 CENTRE_TOLERANCE = 0.1
@@ -72,31 +92,56 @@ class OdometryRow:
     intrinsics: tuple[float, float, float, float]  # fx, fy, cx, cy (pixels)
 
 
+@dataclass(frozen=True)
+class ImuRow:
+    """One `imu.csv` row, in phone axes."""
+
+    stamp_ns: int
+    acceleration_g: tuple[float, float, float]  # includes gravity
+    gyro_rad_s: tuple[float, float, float]
+
+
 def import_recording(
-    source: Path | str, output: Path | str, *, pose_axes: str = "opencv"
+    source: Path | str,
+    output: Path | str,
+    *,
+    pose_axes: str = "opencv",
+    lens: Path | str | None = None,
 ) -> dict[str, Any]:
     """Convert the Stray Scanner folder `source` into the new capture `output`
-    (see module docs); returns the written metadata. Raises ValueError for a
-    malformed recording, unknown `pose_axes`, or an existing output."""
+    (see module docs); `lens` is a JSON file with this phone's measured lens
+    distortion. Returns the written metadata. Raises ValueError for a malformed
+    recording or lens file, unknown `pose_axes`, or an existing output."""
     source, output = Path(source).resolve(), Path(output).resolve()
     if pose_axes not in POSE_AXES:
         raise ValueError(f"pose_axes must be one of {', '.join(POSE_AXES)}")
     if output.exists():
         raise ValueError(f"{output} already exists; choose a new directory")
     rows = read_odometry(source / "odometry.csv")
+    imu, imu_dropped = read_imu(source / "imu.csv")
     width, height, frame_count = _video_size(source / "rgb.mp4")
     calibration = _calibration(rows, width, height, source / "odometry.csv")
+    if lens is not None:
+        calibration |= _measured_lens(Path(lens).resolve(), width, height)
     partial = output.with_name(output.name + ".partial")
     if partial.exists():
         raise ValueError(f"{partial} exists (an earlier import failed); remove it")
     try:
         partial.mkdir(parents=True)
         written, skipped = _write_frames(source / "rgb.mp4", rows, frame_count, partial)
+        if imu:
+            _add_imu_events(partial / "events.jsonl", imu, rows[0].stamp_ns)
+            _write_json(
+                partial / "camera_from_imu.json", [list(r) for r in CAMERA_FROM_IMU]
+            )
         _write_json(partial / "calibration.json", calibration)
         _write_json(partial / "groundtruth.json", _groundtruth(rows, pose_axes))
         metadata = _metadata(
             source, rows, (written, skipped, frame_count), calibration, pose_axes
         )
+        metadata["imu_samples"] = len(imu)
+        metadata["imu_rows_dropped"] = imu_dropped
+        metadata["imu_semantics"] = IMU_SEMANTICS
         _write_json(partial / "metadata.json", metadata)
     except BaseException:
         shutil.rmtree(partial, ignore_errors=True)
@@ -138,6 +183,32 @@ def read_odometry(path: Path) -> list[OdometryRow]:
         if row.stamp_ns <= previous.stamp_ns or row.frame <= previous.frame:
             raise ValueError(f"{path}: times and frame numbers must increase")
     return rows
+
+
+def read_imu(path: Path) -> tuple[list[ImuRow], int]:
+    """The `imu.csv` rows whose times strictly increase, and how many others
+    were dropped; nothing when the file does not exist. ValueError for missing
+    columns or non-finite values."""
+    if not path.is_file():
+        return [], 0
+    rows: list[ImuRow] = []
+    dropped = 0
+    with path.open(newline="") as file:
+        reader = csv.DictReader(file, skipinitialspace=True)
+        columns = ("timestamp", *ACCELERATION_COLUMNS, *GYRO_COLUMNS)
+        missing = set(columns) - set(reader.fieldnames or ())
+        if missing:
+            raise ValueError(f"{path} lacks columns {sorted(missing)}")
+        for record in reader:
+            time_s, ax, ay, az, gx, gy, gz = (float(record[k]) for k in columns)
+            if not all(map(isfinite, (time_s, ax, ay, az, gx, gy, gz))):
+                raise ValueError(f"{path}: non-finite value at time {time_s}")
+            stamp_ns = round(time_s * 1e9)
+            if rows and stamp_ns <= rows[-1].stamp_ns:
+                dropped += 1
+                continue
+            rows.append(ImuRow(stamp_ns, (ax, ay, az), (gx, gy, gz)))
+    return rows, dropped
 
 
 def _video_size(path: Path) -> tuple[int, int, int]:
@@ -197,6 +268,31 @@ def _calibration(
             if spread > FOCAL_SPREAD_WARNING
             else []
         ),
+    }
+
+
+def _measured_lens(path: Path, width: int, height: int) -> dict[str, Any]:
+    """The `calibration.json` fields that a measured lens replaces.
+
+    Only distortion is taken: it acts on normalized coordinates, so it combines
+    with the focal length ARKit reports for each recording (which autofocus
+    changes). It must have been measured in the same image shape, because
+    another video mode can crop or process the image differently."""
+    from fusionlab.recordings.distortion import check_distortion
+
+    data = json.loads(path.read_text())
+    check_distortion(data)
+    lens_width, lens_height = data["image_size"]
+    if lens_width * height != lens_height * width:
+        raise ValueError(
+            f"{path} was measured at {lens_width}x{lens_height}, a different image "
+            f"shape from this {width}x{height} video"
+        )
+    return {
+        "distortion_coefficients": data["distortion_coefficients"],
+        "distortion_order": data["distortion_order"],
+        "source": "ARKit per-frame intrinsics (median); measured lens distortion",
+        "lens": str(path),
     }
 
 
@@ -267,12 +363,37 @@ def _camera_event(
     return {
         "type": "CameraSample",
         "stream_id": CAMERA_STREAM_ID,
+        "session_id": SESSION_ID,
         "source_time_ns": row.stamp_ns,
         "received_monotonic_ns": row.stamp_ns - origin,
+        "width": image.shape[1],
+        "height": image.shape[0],
+        "encoding": "jpeg",
+        "source_sequence": None,
         "image_path": relative,
         "image_size_bytes": len(data),
         "image_sha256": sha256(data).hexdigest(),
     }
+
+
+def _add_imu_events(path: Path, imu: list[ImuRow], origin: int) -> None:
+    """Merge `ImuSample` events into the camera events, ordered by time."""
+    events = [json.loads(line) for line in path.read_text().splitlines()]
+    events += [
+        {
+            "type": "ImuSample",
+            "stream_id": IMU_STREAM_ID,
+            "session_id": SESSION_ID,
+            "source_time_ns": row.stamp_ns,
+            "received_monotonic_ns": row.stamp_ns - origin,
+            "acceleration": list(row.acceleration_g),
+            "angular_velocity": list(row.gyro_rad_s),
+            "orientation": None,
+        }
+        for row in imu
+    ]
+    events.sort(key=lambda event: event["source_time_ns"])
+    path.write_text("".join(json.dumps(event) + "\n" for event in events))
 
 
 def _groundtruth(rows: list[OdometryRow], pose_axes: str) -> dict[str, Any]:
@@ -317,11 +438,11 @@ def _metadata(
         "pose_axes": pose_axes,
         "intrinsics_scaled_by": calibration["intrinsics_scaled_by"],
         "receive_timing": RECEIVE_TIMING,
-        "not_imported": ["imu.csv", "depth/", "confidence/", "distortion/"],
+        "not_imported": ["depth/", "confidence/", "distortion/"],
         "source_url": SOURCE_URL,
     }
 
 
-def _write_json(path: Path, data: dict[str, Any]) -> None:
+def _write_json(path: Path, data: dict[str, Any] | list[list[float]]) -> None:
     """Indented JSON with a trailing newline."""
     path.write_text(json.dumps(data, indent=2) + "\n")

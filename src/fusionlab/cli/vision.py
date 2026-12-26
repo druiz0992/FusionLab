@@ -246,6 +246,18 @@ def _register_visual_odometry(commands: Commands) -> None:
         action="store_true",
         help="Experimental bounded joint pose/landmark refinement",
     )
+    vo.add_argument(
+        "--gyro",
+        type=Path,
+        metavar="CAPTURE",
+        help="Experimental: guide each turn with this capture's gyro",
+    )
+    vo.add_argument(
+        "--camera-from-imu",
+        type=Path,
+        metavar="FILE",
+        help="JSON 3x3 rotation for --gyro [CAPTURE/camera_from_imu.json]",
+    )
     vo.add_argument("--seed", type=int, default=0)
     vo.add_argument("--max-frames", type=int)
     vo.add_argument("--viewer", action="store_true")
@@ -271,5 +283,7 @@ def run_visual_odometry(args: argparse.Namespace) -> None:
         landmark_policy=args.landmark_policy,
         bundle_adjustment=args.bundle_adjustment,
         seed=args.seed,
+        gyro_capture=args.gyro,
+        camera_from_imu=args.camera_from_imu,
     )
     print(json.dumps(report, indent=2))
